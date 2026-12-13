@@ -33,14 +33,16 @@ PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
 TOKEN_TTL = 600
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
 DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "token_command": "gh auth token"}
-# The inbox's categories. A thread can be in several; "all" is everything.
-CATEGORIES = {"all": "All", "mine": "My repos", "others": "Other repos", "issues": "Issues",
-              "green": "PRs green", "red": "PRs red", "comments": "Comments"}
+# The page's categories, in order. A thread can be in several; "all" is everything. "waiting" lists open
+# pull requests rather than notifications: yours waiting on a maintainer's review, and others' in your repos.
+CATEGORIES = {"all": "All", "comments": "Comments", "issues": "Issues", "red": "PRs CI failing",
+              "green": "PRs CI green", "waiting": "PRs waiting"}
+SETTLED = ("approved", "changes_requested")  # a review decision that means nobody is waiting on a maintainer
 CI = {"SUCCESS": "success", "FAILURE": "failure", "ERROR": "failure", "PENDING": "pending", "EXPECTED": "pending"}
 
 SCHEMA = """
@@ -51,7 +53,8 @@ CREATE TABLE IF NOT EXISTS thread(
 CREATE TABLE IF NOT EXISTS pr(
   key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, url TEXT, author TEXT,
   state TEXT, draft INTEGER NOT NULL DEFAULT 0, ci TEXT, review TEXT, updated_at REAL,
-  mine INTEGER NOT NULL DEFAULT 0, review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0);
+  mine INTEGER NOT NULL DEFAULT 0, review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0,
+  in_my_repos INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -194,11 +197,9 @@ def pr_row(node: dict) -> Optional[dict]:
             "review": (node.get("reviewDecision") or "").lower(), "updated_at": _ts(node.get("updatedAt"))}
 
 
-def categories(t: dict, login: str, prs: dict) -> list[str]:
+def categories(t: dict, prs: dict) -> list[str]:
     """Which inbox categories a thread belongs to (``all`` always)."""
     out = ["all"]
-    owner = t["repo"].split("/", 1)[0].lower()
-    out.append("mine" if login and owner == login.lower() else "others")
     if t["type"] == "Issue":
         out.append("issues")
     if t["type"] == "PullRequest":
@@ -368,13 +369,19 @@ class Mirror:
             if m and (m.group(1), m.group(2), int(m.group(3))) not in wanted:
                 wanted.append((m.group(1), m.group(2), int(m.group(3))))
         found: dict[str, dict] = {}
-        searches = 'mine: search(query: "is:pr is:open archived:false author:@me", type: ISSUE, first: 50) ' \
-                   '{ nodes { ...P } } ' \
-                   'review: search(query: "is:pr is:open archived:false review-requested:@me", type: ISSUE, ' \
-                   'first: 50) { nodes { ...P } }'
+        login = self.meta("login")
+        open_prs = "is:pr is:open archived:false"
+        searches = {"mine": f"{open_prs} author:@me", "review": f"{open_prs} review-requested:@me"}
+        if login:  # pull requests other people opened in the owner's own repositories
+            searches["owned"] = f"{open_prs} user:{login} -author:@me"
         chunks = [wanted[i:i + PR_BATCH] for i in range(0, len(wanted), PR_BATCH)] or [[]]
         for n, chunk in enumerate(chunks):
-            decl, parts, variables = [], [searches] if n == 0 else [], {}
+            decl, parts, variables = [], [], {}
+            if n == 0:
+                for label, q in searches.items():
+                    decl.append(f"$q_{label}: String!")
+                    parts.append(f"{label}: search(query: $q_{label}, type: ISSUE, first: 50) {{ nodes {{ ...P }} }}")
+                    variables[f"q_{label}"] = q
             for i, (owner, name, number) in enumerate(chunk):
                 decl.append(f"$o{i}: String!, $n{i}: String!, $p{i}: Int!")
                 parts.append(f"t{i}: repository(owner: $o{i}, name: $n{i}) {{ pullRequest(number: $p{i}) {{ ...P }} }}")
@@ -386,12 +393,12 @@ class Mirror:
                 if row:
                     row["in_inbox"] = 1
                     found[row["key"]] = {**found.get(row["key"], {}), **row}
-            for label, flag in (("mine", "mine"), ("review", "review_requested")):
+            for label, flag in (("mine", "mine"), ("review", "review_requested"), ("owned", "in_my_repos")):
                 for node in ((data.get(label) or {}).get("nodes") or []):
                     row = pr_row(node)
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
-        rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, **r} for r in found.values()]
+        rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
         self._replace("pr", rows)
         self.set_meta(prs_at=now)
 
@@ -418,7 +425,7 @@ class Mirror:
 
     def threads(self, view: str = "unread", category: str = "all") -> list[dict]:
         """Inbox threads, newest first, each with its categories and (for a pull request) its state and CI."""
-        prs, login = self.prs(), self.meta("login")
+        prs = self.prs()
         where = "unread=1" if view == "unread" else "1"
         out = []
         for r in self.db.execute(f"SELECT * FROM thread WHERE {where} ORDER BY updated_at DESC"):
@@ -427,21 +434,26 @@ class Mirror:
             d["pr_key"] = pr_key_of(d["api_url"])
             pr = prs.get(d["pr_key"]) or {}
             d["pr"] = {k: pr.get(k) for k in ("state", "ci", "review", "draft", "number")} if pr else None
-            d["categories"] = categories(d, login, prs)
+            d["categories"] = categories(d, prs)
             if category == "all" or category in d["categories"]:
                 out.append(d)
         return out
 
     def pull_requests(self) -> dict:
-        """Open pull requests: the owner's own and those waiting on the owner's review."""
-        rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' AND (mine=1 OR "
-                                                 "review_requested=1) ORDER BY updated_at DESC")]
+        """Open pull requests that are waiting: ``maintainer`` (yours in other people's repositories, not a draft,
+        no approval or changes requested yet), ``my_repos`` (opened by others in yours) and ``review`` (your
+        review requested elsewhere)."""
+        login = (self.meta("login") or "").lower()
+        rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' ORDER BY updated_at DESC")]
         for r in rows:
             r["draft"] = bool(r["draft"])
-        return {"mine": [r for r in rows if r["mine"]], "review": [r for r in rows if r["review_requested"]]}
+        theirs = lambda r: r["repo"].split("/", 1)[0].lower() != login
+        return {"maintainer": [r for r in rows if r["mine"] and theirs(r) and not r["draft"] and r["review"] not in SETTLED],
+                "my_repos": [r for r in rows if r["in_my_repos"]],
+                "review": [r for r in rows if r["review_requested"] and not r["in_my_repos"]]}
 
     def counts(self) -> dict:
-        login, prs = self.meta("login"), self.prs()
+        prs = self.prs()
         per = {c: 0 for c in CATEGORIES}
         total = 0
         for r in self.db.execute("SELECT * FROM thread"):
@@ -449,8 +461,9 @@ class Mirror:
             total += 1
             if d["unread"]:
                 d["pr_key"] = pr_key_of(d["api_url"])
-                for c in categories(d, login, prs):
+                for c in categories(d, prs):
                     per[c] += 1
+        per["waiting"] = sum(len(v) for v in self.pull_requests().values())
         return {"unread": per["all"], "total": total, "category_unread": per}
 
     # ------------------------------------------------------------------ acting

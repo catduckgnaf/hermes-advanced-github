@@ -16,9 +16,8 @@ const POLL_MS = 30_000
 const WATCH_MS = 60_000
 // Shown before the first answer; the backend's list wins once it answers.
 const CATEGORIES = [
-  { id: 'all', label: 'All' }, { id: 'mine', label: 'My repos' }, { id: 'others', label: 'Other repos' },
-  { id: 'issues', label: 'Issues' }, { id: 'green', label: 'PRs green' }, { id: 'red', label: 'PRs red' },
-  { id: 'comments', label: 'Comments' }
+  { id: 'all', label: 'All' }, { id: 'comments', label: 'Comments' }, { id: 'issues', label: 'Issues' },
+  { id: 'red', label: 'PRs CI failing' }, { id: 'green', label: 'PRs CI green' }, { id: 'waiting', label: 'PRs waiting' }
 ]
 const TYPE = { PullRequest: 'PR', Issue: 'Issue', CheckSuite: 'CI', Release: 'Release', Discussion: 'Discussion',
   Commit: 'Commit', RepositoryVulnerabilityAlert: 'Security', RepositoryDependabotAlertsThread: 'Dependabot' }
@@ -126,11 +125,10 @@ function PullRequest({ ctx, pr }) {
   ] })
 }
 
-function Inbox({ ctx, data, category, setCategory, view, setView }) {
-  const qc = () => queryClient.invalidateQueries({ queryKey: KEY })
+function Inbox({ ctx, data, category, setCategory, view }) {
   const done = res => {
     if (res && !res.ok && res.message) host.notify({ kind: 'info', message: res.message })
-    qc()
+    queryClient.invalidateQueries({ queryKey: KEY })
   }
   const act = useMutation({ mutationFn: body => ctx.rest('/act', { method: 'POST', body }), onSuccess: done,
     onError: err => host.notifyError(err, 'GitHub did not take that') })
@@ -143,34 +141,42 @@ function Inbox({ ctx, data, category, setCategory, view, setView }) {
   const bar = jsxs('div', { className: 'agh-bar', children: [
     jsx(SegmentedControl, { value: category, onChange: setCategory, options: cats }),
     jsx('span', { className: 'agh-fill' }),
-    jsx(SegmentedControl, { value: view, onChange: setView, options: [{ id: 'unread', label: 'Unread' }, { id: 'all', label: 'All' }] }),
-    jsx(Button, { size: 'sm', variant: 'ghost', disabled: readAll.isPending || !data?.unread,
+    category !== 'waiting' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: readAll.isPending || !data?.unread,
       title: 'Mark every notification read on GitHub', onClick: () => readAll.mutate(), children: 'Mark all read' })
   ] })
-  const body = threads.length === 0
-    ? jsx(EmptyState, { title: view === 'unread' ? 'Nothing unread' : 'Nothing here',
+  let body
+  if (category === 'waiting') {
+    body = jsx(PullRequests, { ctx, data })
+  } else if (threads.length === 0) {
+    body = jsx(EmptyState, { title: view === 'unread' ? 'Nothing unread' : 'Nothing here',
       description: category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
-    : jsx('div', { className: 'agh-list', children: threads.map(t =>
+  } else {
+    body = jsx('div', { className: 'agh-list', children: threads.map(t =>
       jsx(Thread, { ctx, t, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
+  }
   return [jsx('div', { children: bar }, 'bar'), jsx('div', { children: body }, 'body')]
 }
 
+// PRs waiting: yours waiting on a maintainer's review, others' in your repositories, and reviews asked of you.
 function PullRequests({ ctx, data }) {
-  const prs = data?.pull_requests || { mine: [], review: [] }
-  if (!prs.mine.length && !prs.review.length) {
-    return jsx(EmptyState, { title: 'No open pull requests',
-      description: 'Your open pull requests and the ones waiting on your review show up here.' })
+  const prs = data?.pull_requests || {}
+  const groups = [['Waiting on maintainer review', prs.maintainer], ['Your repos', prs.my_repos],
+    ['Your review requested', prs.review]].filter(([, rows]) => rows && rows.length)
+  if (!groups.length) {
+    return jsx(EmptyState, { title: 'No pull requests waiting',
+      description: 'Your pull requests waiting on a maintainer, and open ones in your repositories, show up here.' })
   }
-  const group = (title, rows) => rows.length ? [
+  return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
     jsx('div', { className: 'agh-group', children: `${title} · ${rows.length}` }, `${title}-h`),
     ...rows.map(pr => jsx(PullRequest, { ctx, pr }, `${title}-${pr.key}`))
-  ] : []
-  return jsx('div', { className: 'agh-list', children: [...group('Waiting on your review', prs.review), ...group('Yours', prs.mine)] })
+  ]) })
 }
 
 function GitHubPage({ ctx }) {
-  const [tab, setTab] = useState(() => ctx.storage.get('tab', 'inbox'))
-  const [category, setCategory] = useState(() => ctx.storage.get('category', 'all'))
+  const [category, setCategory] = useState(() => {
+    const saved = ctx.storage.get('category', 'all')
+    return CATEGORIES.some(c => c.id === saved) ? saved : 'all'
+  })
   const [view, setView] = useState(() => ctx.storage.get('view', 'unread'))
   const keep = (set, k) => v => { set(v); ctx.storage.set(k, v) }
   const query = useQuery({
@@ -185,32 +191,30 @@ function GitHubPage({ ctx }) {
     },
     onError: err => host.notifyError(err, 'Could not reach GitHub') })
   const data = query.data
-  const nPr = data ? data.pull_requests.review.length : 0
+  const waiting = data?.category_unread?.waiting || 0
 
+  // Unread / All at the top right, as in the Advanced Inbox.
   const head = jsxs('header', { className: 'agh-head', children: [
     jsx('h2', { className: 'agh-title', children: 'GitHub' }),
     jsx('span', { className: 'agh-sub', children: data
-      ? [data.login ? `@${data.login}` : '', `${data.unread} unread`, nPr ? `${nPr} waiting on your review` : '',
+      ? [data.login ? `@${data.login}` : '', `${data.unread} unread`, waiting ? `${waiting} PRs waiting` : '',
           data.last_ok ? `checked ${ago(data.last_ok)}` : 'not checked yet'].filter(Boolean).join(' · ')
       : '' }),
     (query.isFetching || refresh.isPending) && jsx(GlyphSpinner, { ariaLabel: 'Refreshing' }),
     jsx(Button, { size: 'sm', variant: 'ghost', disabled: refresh.isPending, onClick: () => refresh.mutate(), children: 'Refresh' }),
-    jsx(SegmentedControl, { value: tab, onChange: keep(setTab, 'tab'), options: [
-      { id: 'inbox', label: data?.unread ? `Inbox ${data.unread}` : 'Inbox' },
-      { id: 'prs', label: nPr ? `Pull requests ${nPr}` : 'Pull requests' }] })
+    jsx(SegmentedControl, { value: view, onChange: keep(setView, 'view'),
+      options: [{ id: 'unread', label: 'Unread' }, { id: 'all', label: 'All' }] })
   ] })
 
   let body
-  if (query.isError) {
+  if (query.isError && !data) {
     body = jsx(ErrorState, { title: 'Advanced GitHub unavailable',
       description: 'The backend did not answer for this agent. Enable advanced-github in this profile ' +
         '(hermes -p <profile> plugins enable advanced-github) and restart the gateway once.' })
   } else if (!data) {
     body = jsx(GlyphSpinner, { ariaLabel: 'Loading' })
-  } else if (tab === 'prs') {
-    body = jsx(PullRequests, { ctx, data })
   } else {
-    body = jsx(Inbox, { ctx, data, category, setCategory: keep(setCategory, 'category'), view, setView: keep(setView, 'view') })
+    body = jsx(Inbox, { ctx, data, category, setCategory: keep(setCategory, 'category'), view })
   }
   const note = data?.error && jsx('div', { className: 'agh-note', children: `Last poll failed: ${data.error}` })
   const foot = data && jsx('div', { className: 'agh-foot', children:
