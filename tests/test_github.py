@@ -67,7 +67,7 @@ class FakeGitHub:
 
 @pytest.fixture
 def gh(tmp_path, monkeypatch):
-    monkeypatch.setenv("GH_TOKEN", "t0ken")
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
     fake = FakeGitHub()
     clock = {"now": 1_800_000_000.0}
     m = core.Mirror(tmp_path, fetch=fake, clock=lambda: clock["now"], conf=dict(core.DEFAULTS))
@@ -190,9 +190,10 @@ def test_mirror_is_per_profile_unless_shared(tmp_path, monkeypatch):
     assert core.data_dir({**core.DEFAULTS, "shared_mirror": "yes"}) == prof / "plugin-data" / "advanced-github"
 
 
-def test_token_prefers_the_profile_env_and_never_runs_the_command(monkeypatch):
-    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("ran the token command"))
-    assert core.token("gh auth token", env="from-profile") == "from-profile"
+def test_token_comes_only_from_the_profile_secret(monkeypatch):
+    assert core.token(env="from-profile") == "from-profile"
+    with pytest.raises(core.GitHubError, match="GITHUB_TOKEN"):
+        core.token(env="")
 
 
 def test_tick_hook_builds_the_mirror_in_the_hook_scope(tmp_path, monkeypatch):
@@ -212,3 +213,13 @@ def test_tick_hook_builds_the_mirror_in_the_hook_scope(tmp_path, monkeypatch):
     plugin._on_tick()
     plugin._on_tick()  # rate-limited: no second mirror
     assert seen["path"] == tmp_path / "p" / "github.db"
+
+
+def test_settings_view_is_read_only_and_reports_the_token(tmp_path, monkeypatch):
+    from advanced_github import service
+    monkeypatch.setattr(core, "settings", lambda: {**core.DEFAULTS, "poll_seconds": 120})
+    monkeypatch.setattr(core, "data_dir", lambda conf=None: tmp_path)
+    monkeypatch.setattr(core, "env_token", lambda: "")
+    out = service.settings_view()
+    assert out["ok"] and out["token_set"] is False and out["mirror"] == str(tmp_path)
+    assert {f["key"]: f["value"] for f in out["fields"]}["poll_seconds"] == 120
