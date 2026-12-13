@@ -72,6 +72,11 @@ def read_all(body: ReadAll) -> dict:
     return _service().read_all(body.repo)
 
 
+@router.get("/settings")
+def get_settings() -> dict:
+    return _service().settings_view()
+
+
 @router.post("/refresh")
 def refresh() -> dict:
     return _service().refresh(force=True)

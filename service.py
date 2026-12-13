@@ -86,6 +86,22 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
             m.close()
 
 
+LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
+          "shared_mirror": "Share one mirror across profiles"}
+
+
+def settings_view() -> dict:
+    """The active profile's settings and whether its token is set, read only. Editing happens in Hermes'
+    own Settings ▸ Plugins form (the page links there), so this plugin never writes config or secrets."""
+    try:
+        conf = core.settings()
+        where = str(core.data_dir(conf))
+    except Exception as exc:
+        return {"ok": False, "message": f"settings unavailable: {exc}"}
+    return {"ok": True, "token_set": bool(core.env_token()), "mirror": where,
+            "fields": [{"key": k, "label": v, "value": conf.get(k)} for k, v in LABELS.items()]}
+
+
 def tick(mirror: Optional[core.Mirror] = None, **_: Any) -> None:
     """Gateway hook: poll when due. ``mirror`` is built by the caller in the hook's profile scope, so a worker
     thread never reads another profile's config or token. Never raises."""
