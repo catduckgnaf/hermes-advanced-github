@@ -86,6 +86,32 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
             m.close()
 
 
+PLUGIN_DIR = __import__("pathlib").Path(__file__).resolve().parent
+
+
+def settings_fields() -> dict:
+    """This plugin's settings as Hermes renders them (secrets carry only ``has_value``), for the active
+    profile. Same source as Settings ▸ Plugins."""
+    try:
+        from hermes_cli.plugins_settings import plugin_settings_fields
+        return {"ok": True, "fields": plugin_settings_fields(core.PLUGIN, PLUGIN_DIR)}
+    except Exception as exc:
+        return {"ok": False, "message": f"settings unavailable: {exc}", "fields": []}
+
+
+def save_settings(values: dict) -> dict:
+    """Write non-secret settings through Hermes' own writer (schema-checked, atomic, active profile)."""
+    try:
+        from hermes_cli.plugins_settings import save_plugin_settings
+        written = save_plugin_settings(core.PLUGIN, PLUGIN_DIR, values)
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "message": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "message": f"could not save: {exc}"}
+    broadcast()
+    return {"ok": True, "written": written}
+
+
 def tick(mirror: Optional[core.Mirror] = None, **_: Any) -> None:
     """Gateway hook: poll when due. ``mirror`` is built by the caller in the hook's profile scope, so a worker
     thread never reads another profile's config or token. Never raises."""

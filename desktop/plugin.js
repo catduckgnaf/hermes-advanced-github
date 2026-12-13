@@ -2,10 +2,10 @@
 // Data and actions go through this plugin's backend (dashboard/plugin_api.py at /api/plugins/advanced-github/),
 // which polls GitHub and writes read, done and unsubscribe back to it. Links open in the default browser.
 import {
-  atom, Badge, Button, EmptyState, ErrorState, GlyphSpinner, host, PALETTE_AREA, queryClient, relativeTime,
-  ROUTES_AREA, SegmentedControl, SIDEBAR_NAV_AREA, useMutation, useQuery, useValue
+  atom, Badge, Button, EmptyState, ErrorState, GlyphSpinner, host, Input, ListRow, PALETTE_AREA, queryClient,
+  relativeTime, ROUTES_AREA, SegmentedControl, SIDEBAR_NAV_AREA, ToggleRow, useMutation, useQuery, useValue
 } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'advanced-github'
@@ -54,6 +54,11 @@ const CSS = `
 .agh-settings{display:flex;flex-direction:column;gap:10px;max-width:560px;padding:4px 0}
 .agh-settings h3{font-size:13px;font-weight:600;margin:0}
 .agh-settings p{font-size:12px;line-height:18px;color:var(--ui-text-secondary);margin:0}
+.agh-panel{border:1px solid var(--ui-stroke-secondary);border-radius:10px;padding:14px 16px;background:var(--ui-bg-secondary)}
+.agh-panel .agh-settings{max-width:none}
+.agh-num{width:110px}
+.agh-save{display:flex;gap:8px;align-items:center}
+.agh-ok{font-size:12px;color:var(--ui-text-tertiary)}
 `
 
 const $popups = atom('important')
@@ -178,6 +183,7 @@ function GitHubPage({ ctx }) {
     return CATEGORIES.some(c => c.id === saved) ? saved : 'all'
   })
   const [view, setView] = useState(() => ctx.storage.get('view', 'unread'))
+  const [showSettings, setShowSettings] = useState(false)
   const keep = (set, k) => v => { set(v); ctx.storage.set(k, v) }
   const query = useQuery({
     queryKey: [...KEY, view, category],
@@ -202,6 +208,8 @@ function GitHubPage({ ctx }) {
       : '' }),
     (query.isFetching || refresh.isPending) && jsx(GlyphSpinner, { ariaLabel: 'Refreshing' }),
     jsx(Button, { size: 'sm', variant: 'ghost', disabled: refresh.isPending, onClick: () => refresh.mutate(), children: 'Refresh' }),
+    jsx(Button, { size: 'sm', variant: showSettings ? 'secondary' : 'ghost', onClick: () => setShowSettings(v => !v),
+      'aria-pressed': showSettings, children: 'Settings' }),
     jsx(SegmentedControl, { value: view, onChange: keep(setView, 'view'),
       options: [{ id: 'unread', label: 'Unread' }, { id: 'all', label: 'All' }] })
   ] })
@@ -220,20 +228,66 @@ function GitHubPage({ ctx }) {
   const foot = data && jsx('div', { className: 'agh-foot', children:
     `GitHub has no webhook for notifications, so the gateway checks every ${data.interval}s or so. ` +
     'Read, Done and Unsubscribe change your inbox on github.com too.' })
-  return jsx('div', { className: 'agh', children: jsxs('div', { className: 'agh-inner', children: [head, note, body, foot] }) })
+  return jsx('div', { className: 'agh', children: jsxs('div', { className: 'agh-inner', children: [head,
+    showSettings && jsx('div', { className: 'agh-panel', children: jsx(Settings, { ctx }) }), note, body, foot] }) })
 }
 
-function SettingsPage({ ctx }) {
+const SETTINGS_KEY = [ID, 'settings']
+
+// One settings view, shown in the page (gear) and under Settings ▸ Plugins. Plugin settings are Hermes' own
+// fields for the active profile (GET/POST /settings); the token is a Hermes secret, set in Settings ▸ Plugins.
+function Settings({ ctx }) {
   const mode = useValue($popups)
+  const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => ctx.rest('/settings') })
+  const fields = query.data?.fields || []
+  const [draft, setDraft] = useState({})
+  const [saved, setSaved] = useState('')
+  useEffect(() => { setDraft({}) }, [query.data])
+  const save = useMutation({
+    mutationFn: values => ctx.rest('/settings', { method: 'POST', body: { values } }),
+    onSuccess: res => {
+      if (res && !res.ok) { host.notify({ kind: 'warning', message: res.message || 'Could not save' }); return }
+      setSaved('Saved'); setDraft({})
+      queryClient.invalidateQueries({ queryKey: SETTINGS_KEY }); queryClient.invalidateQueries({ queryKey: KEY })
+    },
+    onError: err => host.notifyError(err, 'Could not save settings')
+  })
+  const value = f => (f.key in draft ? draft[f.key] : f.value)
+  const edit = (k, v) => { setSaved(''); setDraft(d => ({ ...d, [k]: v })) }
+  const rows = fields.map(f => {
+    if (f.type === 'secret') {
+      return jsx(ListRow, { key: f.key, title: f.label, description: f.description,
+        action: jsx(Badge, { children: f.has_value ? 'Set' : 'Missing' }),
+        hint: f.has_value ? null : `Set ${f.env} under Settings ▸ Plugins ▸ Advanced GitHub, or hermes config set ${f.env}.` })
+    }
+    if (f.type === 'boolean') {
+      return jsx(ToggleRow, { key: f.key, label: f.label, description: f.description, checked: !!value(f),
+        onChange: v => edit(f.key, v) })
+    }
+    if (f.type === 'number') {
+      return jsx(ListRow, { key: f.key, title: f.label, description: f.description,
+        action: jsx(Input, { className: 'agh-num', type: 'number', size: 'sm', value: String(value(f) ?? ''),
+          onChange: e => edit(f.key, e.target.value === '' ? '' : Number(e.target.value)) }) })
+    }
+    return jsx(ListRow, { key: f.key, title: f.label, description: f.description,
+      action: jsx(Input, { size: 'sm', value: String(value(f) ?? ''), onChange: e => edit(f.key, e.target.value) }) })
+  })
+  const dirty = Object.keys(draft).length > 0
+  const clean = Object.fromEntries(Object.entries(draft).filter(([, v]) => v !== '' && !Number.isNaN(v)))
   return jsxs('div', { className: 'agh-settings', children: [
     jsx('h3', { children: 'Pop-up notifications' }),
     jsx('p', { children: 'A Windows or macOS notification when something new reaches your GitHub inbox while you are away ' +
       'from Hermes. Important: review requests, mentions, assignments, security alerts and your pull requests turning red. ' +
       "The app's own Settings ▸ Notifications ▸ Plugin notifications switch must be on too." }),
     jsx(SegmentedControl, { value: mode, options: POPUPS, onChange: id => { $popups.set(id); ctx.storage.set('popups', id) } }),
-    jsx('h3', { children: 'Account and polling' }),
-    jsx('p', { children: 'The gateway uses its own gh login (or GH_TOKEN). Poll interval, how many threads to keep and the ' +
-      'token command are in the plugin settings: hermes plugins config advanced-github.' })
+    jsx('h3', { children: 'Account and polling (this profile)' }),
+    query.isError ? jsx('p', { children: 'Settings unavailable: the backend did not answer for this profile.' })
+      : !query.data ? jsx(GlyphSpinner, { ariaLabel: 'Loading settings' }) : rows,
+    fields.length > 0 && jsxs('div', { className: 'agh-save', children: [
+      jsx(Button, { size: 'sm', disabled: !dirty || save.isPending, onClick: () => save.mutate(clean), children: 'Save' }),
+      dirty && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => setDraft({}), children: 'Undo' }),
+      saved && jsx('span', { className: 'agh-ok', children: saved })
+    ] })
   ] })
 }
 
@@ -259,7 +313,7 @@ export default {
       { id: 'open', area: PALETTE_AREA, data: { id: `${ID}.open`, label: 'Open GitHub notifications',
         keywords: ['github', 'notifications', 'pull requests', 'pr', 'issues', 'ci'], run: () => host.navigate(PATH) } }
     ])
-    ctx.registerSettingsPage({ id: 'github', title: 'Advanced GitHub', icon: 'github', render: () => jsx(SettingsPage, { ctx }) })
+    ctx.registerSettingsPage({ id: 'github', title: 'Advanced GitHub', icon: 'github', render: () => jsx(Settings, { ctx }) })
 
     // Sidebar row after Advanced Inbox (51), with the unread count; re-registered when it changes.
     let disposeNav = () => {}

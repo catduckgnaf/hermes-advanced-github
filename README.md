@@ -31,7 +31,7 @@ Needs Hermes Agent and Hermes Desktop 1.0 or newer.
 
    A gateway serving several profiles loads each profile's dashboard plugins from that profile's `plugins.enabled`, so enable it in every profile you point Desktop at too: `hermes -p <profile> plugins enable advanced-github`, after linking or installing it there. Each profile keeps its own mirror; set `shared_mirror: true` in the profiles that should share one.
 
-2. **GitHub access.** The gateway user's `gh` login (`gh auth login`) works as is. Otherwise set `GH_TOKEN` or `GITHUB_TOKEN` in the profile's `.env` (or the gateway's environment): a classic token with `notifications` (to read the inbox) and `repo` (private pull requests). Fine-grained tokens and GitHub App tokens cannot read notifications.
+2. **GitHub token.** Set `GITHUB_TOKEN` for each profile that shows the page: `hermes config set GITHUB_TOKEN` (or `hermes -p <profile> config set GITHUB_TOKEN`), or fill it in under the plugin's settings in Desktop. Use a classic token with `notifications` (to read the inbox) and `repo` (private pull requests); fine-grained tokens and GitHub App tokens cannot read notifications. Profiles are isolated, so a profile does not see the root's token.
 
 3. **Restart the gateway** once. The backend (`dashboard/plugin_api.py`) mounts only at start-up.
 
@@ -46,13 +46,15 @@ Needs Hermes Agent and Hermes Desktop 1.0 or newer.
 
 ## Configure
 
-Under `plugins.entries.advanced-github.settings`, or `hermes plugins config advanced-github`:
+The **Settings** button in the page header (also under Settings ▸ Plugins ▸ Advanced GitHub) edits these for the active profile; `hermes plugins config advanced-github` does the same from a terminal.
+
+Stored under `plugins.entries.advanced-github.settings`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `token` | | secret: the profile's `GITHUB_TOKEN` in `.env`, never in `config.yaml` |
 | `poll_seconds` | `60` | how often to ask GitHub; never below 60 or GitHub's `X-Poll-Interval` |
 | `max_threads` | `100` | newest notification threads mirrored (50 to 1000) |
-| `token_command` | `gh auth token` | prints a token when `GH_TOKEN` and `GITHUB_TOKEN` are unset |
 | `shared_mirror` | `false` | `true` keeps the mirror under the root home, shared with every profile that also sets it |
 
 ## Commands
@@ -66,13 +68,13 @@ Under `plugins.entries.advanced-github.settings`, or `hermes plugins config adva
 ## Disclosure
 
 - **Network:** `api.github.com` only: `GET /notifications`, `GET /user`, `POST /graphql` (read-only queries), and, only when you press a button, `PATCH`/`DELETE /notifications/threads/<id>`, `PUT /notifications/threads/<id>/subscription` and `PUT /notifications` (or `/repos/<repo>/notifications`) for Mark all read. Nothing else, no telemetry, no model calls.
-- **Credentials:** reads the active profile's `GH_TOKEN` or `GITHUB_TOKEN` through Hermes' scoped lookup (`hermes_cli.config.get_env_value`), else the output of `token_command`, held in memory for ten minutes. Never written anywhere.
+- **Credentials:** the active profile's `GITHUB_TOKEN` (declared in `requires_env`), read with `agent.secret_scope.get_secret`. Never read from a file or another tool's login, never written anywhere.
 - **Files written:** `<profile home>/plugin-data/advanced-github/github.db` (+ `-wal`/`-shm`), resolved through `get_hermes_home()` on every call; under the root home instead only for a profile that sets `shared_mirror: true`. It holds the mirrored threads, pull request state and poll bookkeeping. It is a cache; deleting it is safe.
-- **Backend:** `GET /api/plugins/advanced-github/items`, `POST /act`, `POST /read-all`, `POST /refresh`, inside Hermes' authenticated dashboard mount. After a change it broadcasts `plugin.advanced-github.changed` to connected Desktop windows (no payload).
+- **Backend:** `GET /api/plugins/advanced-github/items`, `POST /act`, `POST /read-all`, `POST /refresh`, `GET`/`POST /settings` (Hermes' `plugin_settings_fields` / `save_plugin_settings`; secrets refused), inside Hermes' authenticated dashboard mount. After a change it broadcasts `plugin.advanced-github.changed` to connected Desktop windows (no payload).
 - **Hooks:** one, `on_kanban_dispatch_tick` (at most every 30 s per mirror): settings, mirror path and token are resolved in the hook's profile scope, then the poll runs in a background thread with only those values.
 - **Desktop page (`desktop/plugin.js`):** imports only `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`; talks only to its own backend through `ctx.rest`; opens links with `ctx.os.openExternal`; registers one page, one sidebar row, one palette command and one settings page; polls its backend once a minute for the unread count and pop-ups; keeps its view choices and the pop-up setting in `ctx.storage`.
-- **Commands run:** `token_command` (default `gh auth token`, set only in your config) when the profile has no token.
-- **Core modules used:** `hermes_constants` (`get_hermes_home`, `get_default_hermes_root`), `hermes_cli.config` (`load_config_readonly`, `get_env_value`) and `hermes_cli.plugin_events.broadcast_plugin_event`. No private Hermes internals.
+- **Commands run:** none.
+- **Core modules used:** `hermes_constants` (`get_hermes_home`, `get_default_hermes_root`), `hermes_cli.config` (`load_config_readonly`), `agent.secret_scope.get_secret` and `hermes_cli.plugin_events.broadcast_plugin_event`. No private Hermes internals.
 
 ## Uninstall
 

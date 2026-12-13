@@ -8,8 +8,8 @@ Pull requests (the ones in the inbox, the owner's own open ones and those waitin
 their state, CI rollup and review decision from one batched GraphQL query every ``PR_EVERY`` seconds.
 
 One mirror per profile, under that profile's home (``plugin-data/advanced-github``); ``shared_mirror: true``
-opts a profile into one mirror under the root home instead. Stdlib only; the token comes from the profile's
-``GH_TOKEN`` or ``GITHUB_TOKEN``, else ``gh auth token``, and is never written anywhere.
+opts a profile into one mirror under the root home instead. Stdlib only; the token is the profile's
+``GITHUB_TOKEN`` through Hermes' scoped secret lookup, and is never written anywhere.
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import json
 import os
 import re
 import sqlite3
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -32,12 +31,11 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
-TOKEN_TTL = 600
 SCHEMA_VERSION = "3"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
-DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "token_command": "gh auth token", "shared_mirror": False}
+DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False}
 # The page's categories, in order. A thread can be in several; "all" is everything. "waiting" lists open
 # pull requests rather than notifications: yours waiting on a maintainer's review, and others' in your repos.
 CATEGORIES = {"all": "All", "comments": "Comments", "issues": "Issues", "red": "PRs CI failing",
@@ -116,39 +114,23 @@ def _int(value: Any, default: int, low: int, high: int) -> int:
 
 # --------------------------------------------------------------------------- GitHub
 
-_token: dict[str, Any] = {"value": None, "at": 0.0, "command": None}
-
-
 def env_token() -> str:
-    """``GH_TOKEN`` or ``GITHUB_TOKEN`` from the active profile's environment, via Hermes' own lookup."""
+    """``GITHUB_TOKEN`` for the active profile, through Hermes' scoped secret lookup (never another
+    profile's value, never a file or another tool's login)."""
     try:
-        from hermes_cli.config import get_env_value
+        from agent.secret_scope import get_secret
+        return (get_secret("GITHUB_TOKEN") or "").strip()
     except Exception:
         return ""
-    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
-        value = (get_env_value(name) or "").strip()
-        if value:
-            return value
-    return ""
 
 
-def token(command: str = DEFAULTS["token_command"], now: Optional[float] = None, env: Optional[str] = None) -> str:
-    """The profile's ``GH_TOKEN`` / ``GITHUB_TOKEN``, else the output of ``token_command`` (cached ten minutes)."""
-    env = env_token() if env is None else env
-    if env:
-        return env
-    now = time.time() if now is None else now
-    if _token["value"] and _token["command"] == command and now - _token["at"] < TOKEN_TTL:
-        return _token["value"]
-    try:
-        run = subprocess.run(str(command).split(), capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise GitHubError(f"no GitHub token: {command!r} failed ({exc}). Run `gh auth login` as the gateway user.")
-    value = (run.stdout or "").strip().splitlines()[0:1]
-    if run.returncode != 0 or not value:
-        raise GitHubError("no GitHub token: run `gh auth login` as the gateway user, or set GH_TOKEN.")
-    _token.update(value=value[0].strip(), at=now, command=command)
-    return _token["value"]
+def token(env: Optional[str] = None) -> str:
+    """The profile's ``GITHUB_TOKEN``, or a clear error."""
+    value = env_token() if env is None else env
+    if not value:
+        raise GitHubError("no GitHub token: set GITHUB_TOKEN for this profile "
+                          "(hermes config set GITHUB_TOKEN, a classic token with notifications and repo).")
+    return value
 
 
 def http_fetch(method: str, url: str, headers: dict, body: Optional[bytes] = None) -> tuple[int, dict, bytes]:
@@ -290,7 +272,7 @@ class Mirror:
 
     def _call(self, method: str, path: str, *, headers: Optional[dict] = None,
               body: Optional[dict] = None) -> tuple[int, dict, Any]:
-        h = {"Authorization": f"Bearer {token(self.conf.get('token_command') or DEFAULTS['token_command'], env=self.env_token)}",
+        h = {"Authorization": f"Bearer {token(env=self.env_token)}",
              "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
              "User-Agent": "hermes-advanced-github"}
         h.update(headers or {})
@@ -299,8 +281,7 @@ class Mirror:
             h["Content-Type"] = "application/json"
         status, rh, raw = self.fetch(method, API + path, h, data)
         if status == 401:
-            _token.update(value=None, at=0.0)
-            raise GitHubError("GitHub refused the token (401). Run `gh auth login` again as the gateway user.")
+            raise GitHubError("GitHub refused the token (401). Set a valid GITHUB_TOKEN for this profile.")
         if status == 403 and rh.get("x-ratelimit-remaining") == "0":
             raise GitHubError("GitHub rate limit reached; the next poll waits for the reset.")
         try:

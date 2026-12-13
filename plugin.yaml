@@ -19,6 +19,11 @@ provides_hooks:
 provides_cli_commands:
   - advanced-github
 config_schema:
+  token:
+    type: secret
+    env: GITHUB_TOKEN
+    label: GitHub token
+    description: Classic token with the notifications and repo scopes. Stored in this profile's .env as GITHUB_TOKEN; fine-grained tokens cannot read notifications.
   poll_seconds:
     type: integer
     label: Poll interval (seconds)
@@ -29,11 +34,6 @@ config_schema:
     label: Notifications kept
     description: Newest notification threads mirrored (50 to 1000).
     default: 100
-  token_command:
-    type: string
-    label: Token command
-    description: Command that prints a GitHub token when GH_TOKEN and GITHUB_TOKEN are unset. Needs the repo or notifications scope.
-    default: gh auth token
   shared_mirror:
     type: boolean
     label: Share one mirror across profiles
