@@ -7,9 +7,9 @@ The GitHub bell turned out to be a second inbox nobody checks. This puts it on t
 ## How it works
 
 - **No webhook exists for notifications**, so the gateway polls GitHub's Notifications API the way GitHub asks clients to: conditional requests (a "not modified" answer costs no rate limit), never faster than GitHub's `X-Poll-Interval` (normally 60 s). Every 10 minutes it does a full refresh, so threads you read or marked done on github.com drop out here too.
-- **Pull requests** in the inbox, your own open ones and the ones waiting on your review get their state, CI result and review decision from one batched GraphQL query every 2 minutes.
-- **Inbox categories:** All, My repos (repositories you own), Other repos, Issues, PRs green (CI passed), PRs red (CI failed) and Comments (the latest activity is a comment, or you were mentioned). A thread can sit in several. Unread or All.
-- **Pull requests tab:** *Waiting on your review* and *Yours*, each with CI, review and draft badges.
+- **Pull requests** in the inbox, your own open ones, open ones in your repositories and the ones waiting on your review get their state, CI result and review decision from one batched GraphQL query every 2 minutes.
+- **Unread / All** at the top right, as in the Advanced Inbox, then the categories: All, Comments (the latest activity is a comment, or you were mentioned), Issues, PRs CI failing, PRs CI green and PRs waiting. A thread can sit in several.
+- **PRs waiting** lists open pull requests rather than notifications: *Waiting on maintainer review* (yours in other people's repositories, not a draft, no approval or changes requested yet), *Your repos* (opened by others in your repositories) and *Your review requested* (elsewhere), each with CI, review and draft badges.
 - **Act on a thread:** Open (in your default browser; marks it read), Mark read, Done (out of your GitHub inbox), Unsubscribe (stop notifications for that thread, then Done), and Mark all read. These change your inbox on github.com, not just this page.
 - **Pop-ups** (Settings ▸ Plugins ▸ Advanced GitHub): off, *Important* (the default: review requests, mentions, assignments, security alerts, your own pull requests turning red) or everything, as native notifications while you are away from Hermes. The app's own *Plugin notifications* switch must be on too.
 

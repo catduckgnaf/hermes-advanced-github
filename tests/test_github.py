@@ -30,7 +30,7 @@ class FakeGitHub:
     def __init__(self):
         self.notes = []
         self.prs = {}          # "owner/name#n" -> node
-        self.mine, self.review = [], []
+        self.mine, self.review, self.owned = [], [], []
         self.calls = []
         self.not_modified = False
         self.status = None
@@ -55,8 +55,12 @@ class FakeGitHub:
                     key = f"{v}/{q['variables']['n' + i]}#{q['variables']['p' + i]}"
                     data[f"t{i}"] = {"pullRequest": self.prs.get(key)}
             if "mine: search" in q["query"]:
+                assert q["variables"]["q_mine"].endswith("author:@me")
                 data["mine"] = {"nodes": self.mine}
                 data["review"] = {"nodes": self.review}
+            if "owned: search" in q["query"]:
+                assert q["variables"]["q_owned"].endswith("user:catduck -author:@me")
+                data["owned"] = {"nodes": self.owned}
             return 200, {}, json.dumps({"data": data}).encode()
         return 204, {}, b""
 
@@ -89,9 +93,9 @@ def test_poll_mirrors_the_inbox_and_sorts_categories(gh):
     assert m.poll() == "changed"
     assert m.status()["login"] == "catduck" and m.status()["interval"] == 90
     by_id = {t["id"]: t for t in m.threads("all")}
-    assert set(by_id["1"]["categories"]) == {"all", "mine", "issues", "comments"}
-    assert set(by_id["2"]["categories"]) == {"all", "others", "green"}
-    assert set(by_id["3"]["categories"]) == {"all", "mine", "red"}
+    assert set(by_id["1"]["categories"]) == {"all", "issues", "comments"}
+    assert set(by_id["2"]["categories"]) == {"all", "green"}
+    assert set(by_id["3"]["categories"]) == {"all", "red"}
     assert by_id["2"]["url"] == "https://github.com/other/repo/pull/5"
     assert [t["id"] for t in m.threads("unread")] == ["1", "2"] or {t["id"] for t in m.threads("unread")} == {"1", "2"}
     assert [t["id"] for t in m.threads("all", "red")] == ["3"]
@@ -100,14 +104,21 @@ def test_poll_mirrors_the_inbox_and_sorts_categories(gh):
     assert counts["category_unread"]["green"] == 1 and counts["category_unread"]["red"] == 0
 
 
-def test_pull_requests_lists_mine_and_review_requested(gh):
+def test_prs_waiting_groups(gh):
     fake, m, _ = gh
-    fake.mine = [pr_node("catduck/a", 1, "Mine", ci="PENDING", author="catduck")]
-    fake.review = [pr_node("x/y", 2, "Please look", ci="SUCCESS", review="REVIEW_REQUIRED")]
+    fake.mine = [pr_node("catduck/a", 1, "Own repo, not waiting on anyone", author="catduck"),
+                 pr_node("up/stream", 2, "Waiting on a maintainer", ci="PENDING", author="catduck", review="REVIEW_REQUIRED"),
+                 pr_node("up/stream", 3, "Already approved", author="catduck", review="APPROVED"),
+                 pr_node("up/other", 4, "Changes requested: on me", author="catduck", review="CHANGES_REQUESTED")]
+    fake.owned = [pr_node("catduck/a", 9, "Someone's PR to my repo", ci="SUCCESS", author="someone")]
+    fake.review = [pr_node("x/y", 5, "Please look", ci="SUCCESS", review="REVIEW_REQUIRED"),
+                   pr_node("catduck/a", 9, "Someone's PR to my repo", ci="SUCCESS", author="someone")]
     m.poll()
     prs = m.pull_requests()
-    assert [p["key"] for p in prs["mine"]] == ["catduck/a#1"] and prs["mine"][0]["ci"] == "pending"
-    assert [p["key"] for p in prs["review"]] == ["x/y#2"] and prs["review"][0]["review"] == "review_required"
+    assert [p["key"] for p in prs["maintainer"]] == ["up/stream#2"] and prs["maintainer"][0]["ci"] == "pending"
+    assert [p["key"] for p in prs["my_repos"]] == ["catduck/a#9"]
+    assert [p["key"] for p in prs["review"]] == ["x/y#5"]
+    assert m.counts()["category_unread"]["waiting"] == 3
 
 
 def test_poll_waits_for_the_interval_and_a_304_changes_nothing(gh):
