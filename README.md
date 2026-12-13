@@ -25,7 +25,7 @@ Enable it in the profile that runs the gateway and restart the gateway once: the
 
 ## Configure
 
-Under `plugins.entries.advanced-github.settings`, or `hermes plugins settings advanced-github`:
+Under `plugins.entries.advanced-github.settings`, or `hermes plugins config advanced-github`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |

@@ -229,7 +229,7 @@ function SettingsPage({ ctx }) {
     jsx(SegmentedControl, { value: mode, options: POPUPS, onChange: id => { $popups.set(id); ctx.storage.set('popups', id) } }),
     jsx('h3', { children: 'Account and polling' }),
     jsx('p', { children: 'The gateway uses its own gh login (or GH_TOKEN). Poll interval, how many threads to keep and the ' +
-      'token command are in the plugin settings: hermes plugins settings advanced-github.' })
+      'token command are in the plugin settings: hermes plugins config advanced-github.' })
   ] })
 }
 
