@@ -48,7 +48,7 @@ def page(accent, short, tag, plugin_id, art):
     css = CSS.replace("NOISE", NOISE)
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>{css}</style></head>
 <body style="--a:{accent}"><div class="rule"></div>
-<div class="left"><div class="kicker">Hermes &middot; <b>Advanced</b> plugins</div>
+<div class="left"><div class="kicker"><b>Advanced</b> plugins &middot; by catduckgnaf</div>
 <h1>Advanced<br><span>{short}</span></h1><p class="tag">{tag}</p><div class="ver">{plugin_id}</div></div>
 <div class="right">{art}</div></body></html>"""
 

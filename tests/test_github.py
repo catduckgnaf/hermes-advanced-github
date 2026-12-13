@@ -178,3 +178,37 @@ def test_items_shape(gh):
     assert page["category"] == "issues" and [t["id"] for t in page["threads"]] == ["1"]
     assert [c["id"] for c in page["categories"]] == list(core.CATEGORIES)
     assert service.items(category="bogus", mirror=m)["category"] == "all"
+
+
+def test_mirror_is_per_profile_unless_shared(tmp_path, monkeypatch):
+    monkeypatch.delenv("ADVANCED_GITHUB_DIR", raising=False)
+    root, prof = tmp_path / "root", tmp_path / "root" / "profiles" / "work"
+    monkeypatch.setattr(core, "profile_home", lambda: prof)
+    monkeypatch.setattr(core, "root_home", lambda: root)
+    assert core.data_dir(dict(core.DEFAULTS)) == prof / "plugin-data" / "advanced-github"
+    assert core.data_dir({**core.DEFAULTS, "shared_mirror": True}) == root / "plugin-data" / "advanced-github"
+    assert core.data_dir({**core.DEFAULTS, "shared_mirror": "yes"}) == prof / "plugin-data" / "advanced-github"
+
+
+def test_token_prefers_the_profile_env_and_never_runs_the_command(monkeypatch):
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("ran the token command"))
+    assert core.token("gh auth token", env="from-profile") == "from-profile"
+
+
+def test_tick_hook_builds_the_mirror_in_the_hook_scope(tmp_path, monkeypatch):
+    import advanced_github as plugin
+    seen = {}
+    monkeypatch.setattr(core, "data_dir", lambda conf=None: tmp_path / "p")
+    monkeypatch.setattr(core, "settings", lambda: dict(core.DEFAULTS))
+    monkeypatch.setattr(plugin.service, "tick", lambda mirror=None, **_: seen.setdefault("path", mirror.path) and mirror.close())
+
+    class Now:  # run the worker inline
+        def __init__(self, target, kwargs, **_):
+            self.go = lambda: target(**kwargs)
+        def start(self):
+            self.go()
+    monkeypatch.setattr(plugin.threading, "Thread", Now)
+    plugin._last.clear()
+    plugin._on_tick()
+    plugin._on_tick()  # rate-limited: no second mirror
+    assert seen["path"] == tmp_path / "p" / "github.db"

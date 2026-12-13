@@ -7,9 +7,9 @@ A full answer replaces the mirror, so it shows what GitHub's inbox shows (Done t
 Pull requests (the ones in the inbox, the owner's own open ones and those waiting on the owner's review) get
 their state, CI rollup and review decision from one batched GraphQL query every ``PR_EVERY`` seconds.
 
-One mirror per Hermes install, under the root home: a GitHub account belongs to the person, not a profile, and
-every profile's Desktop page reads the same store. Stdlib only; the token comes from ``GH_TOKEN``,
-``GITHUB_TOKEN`` or ``gh auth token``, and is never written anywhere.
+One mirror per profile, under that profile's home (``plugin-data/advanced-github``); ``shared_mirror: true``
+opts a profile into one mirror under the root home instead. Stdlib only; the token comes from the profile's
+``GH_TOKEN`` or ``GITHUB_TOKEN``, else ``gh auth token``, and is never written anywhere.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ SCHEMA_VERSION = "3"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
-DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "token_command": "gh auth token"}
+DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "token_command": "gh auth token", "shared_mirror": False}
 # The page's categories, in order. A thread can be in several; "all" is everything. "waiting" lists open
 # pull requests rather than notifications: yours waiting on a maintainer's review, and others' in your repos.
 CATEGORIES = {"all": "All", "comments": "Comments", "issues": "Issues", "red": "PRs CI failing",
@@ -71,21 +71,25 @@ class GitHubError(Exception):
 
 # --------------------------------------------------------------------------- places and settings
 
+def profile_home() -> Path:
+    """The active profile's home, resolved on every call."""
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home()).expanduser()
+
+
 def root_home() -> Path:
-    """The Hermes root home (never a profile)."""
-    try:
-        from hermes_constants import get_default_hermes_root
-        return Path(get_default_hermes_root()).expanduser()
-    except Exception:
-        home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
-        return home.parent.parent if home.parent.name == "profiles" else home
+    """The Hermes root home, derived from the active profile's home."""
+    from hermes_constants import get_default_hermes_root
+    return Path(get_default_hermes_root(home=profile_home())).expanduser()
 
 
-def data_dir() -> Path:
-    """``ADVANCED_GITHUB_DIR`` (tests) or ``<root>/plugin-data/advanced-github``."""
+def data_dir(conf: Optional[dict] = None) -> Path:
+    """``ADVANCED_GITHUB_DIR`` (tests), else ``plugin-data/advanced-github`` in the active profile's home, or
+    in the root home when the profile sets ``shared_mirror: true``."""
     if os.environ.get("ADVANCED_GITHUB_DIR"):
         return Path(os.environ["ADVANCED_GITHUB_DIR"])
-    return root_home() / "plugin-data" / PLUGIN
+    conf = settings() if conf is None else conf
+    return (root_home() if conf.get("shared_mirror") is True else profile_home()) / "plugin-data" / PLUGIN
 
 
 def settings() -> dict:
@@ -112,16 +116,29 @@ def _int(value: Any, default: int, low: int, high: int) -> int:
 
 # --------------------------------------------------------------------------- GitHub
 
-_token: dict[str, Any] = {"value": None, "at": 0.0}
+_token: dict[str, Any] = {"value": None, "at": 0.0, "command": None}
 
 
-def token(command: str = DEFAULTS["token_command"], now: Optional[float] = None) -> str:
-    """``GH_TOKEN``, ``GITHUB_TOKEN``, else the output of ``token_command`` (cached ten minutes)."""
+def env_token() -> str:
+    """``GH_TOKEN`` or ``GITHUB_TOKEN`` from the active profile's environment, via Hermes' own lookup."""
+    try:
+        from hermes_cli.config import get_env_value
+    except Exception:
+        return ""
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
-        if os.environ.get(name, "").strip():
-            return os.environ[name].strip()
+        value = (get_env_value(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def token(command: str = DEFAULTS["token_command"], now: Optional[float] = None, env: Optional[str] = None) -> str:
+    """The profile's ``GH_TOKEN`` / ``GITHUB_TOKEN``, else the output of ``token_command`` (cached ten minutes)."""
+    env = env_token() if env is None else env
+    if env:
+        return env
     now = time.time() if now is None else now
-    if _token["value"] and now - _token["at"] < TOKEN_TTL:
+    if _token["value"] and _token["command"] == command and now - _token["at"] < TOKEN_TTL:
         return _token["value"]
     try:
         run = subprocess.run(str(command).split(), capture_output=True, text=True, timeout=20)
@@ -130,7 +147,7 @@ def token(command: str = DEFAULTS["token_command"], now: Optional[float] = None)
     value = (run.stdout or "").strip().splitlines()[0:1]
     if run.returncode != 0 or not value:
         raise GitHubError("no GitHub token: run `gh auth login` as the gateway user, or set GH_TOKEN.")
-    _token.update(value=value[0].strip(), at=now)
+    _token.update(value=value[0].strip(), at=now, command=command)
     return _token["value"]
 
 
@@ -225,10 +242,11 @@ class Mirror:
 
     def __init__(self, path: Optional[Path] = None, fetch: Fetch = http_fetch,
                  clock: Callable[[], float] = time.time, conf: Optional[dict] = None):
-        self.path = Path(path or data_dir()) / "github.db"
+        self.conf = conf if conf is not None else settings()
+        self.path = Path(path or data_dir(self.conf)) / "github.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fetch, self.clock = fetch, clock
-        self.conf = conf if conf is not None else settings()
+        self.env_token = env_token()  # read here, in the profile's scope, not in a worker thread
         self.db = sqlite3.connect(str(self.path), timeout=15, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -272,7 +290,7 @@ class Mirror:
 
     def _call(self, method: str, path: str, *, headers: Optional[dict] = None,
               body: Optional[dict] = None) -> tuple[int, dict, Any]:
-        h = {"Authorization": f"Bearer {token(self.conf.get('token_command') or DEFAULTS['token_command'])}",
+        h = {"Authorization": f"Bearer {token(self.conf.get('token_command') or DEFAULTS['token_command'], env=self.env_token)}",
              "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
              "User-Agent": "hermes-advanced-github"}
         h.update(headers or {})

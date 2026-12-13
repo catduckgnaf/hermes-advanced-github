@@ -86,9 +86,13 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
             m.close()
 
 
-def tick(**_: Any) -> None:
-    """Gateway hook: poll when due. Never raises."""
+def tick(mirror: Optional[core.Mirror] = None, **_: Any) -> None:
+    """Gateway hook: poll when due. ``mirror`` is built by the caller in the hook's profile scope, so a worker
+    thread never reads another profile's config or token. Never raises."""
     try:
-        refresh()
+        refresh(mirror=mirror)
     except Exception as exc:
         log.debug("advanced-github poll failed: %s", exc)
+    finally:
+        if mirror is not None:
+            mirror.close()
