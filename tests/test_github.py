@@ -215,17 +215,11 @@ def test_tick_hook_builds_the_mirror_in_the_hook_scope(tmp_path, monkeypatch):
     assert seen["path"] == tmp_path / "p" / "github.db"
 
 
-def test_settings_go_through_hermes_plugin_settings(monkeypatch):
-    import hermes_cli.plugins_settings as ps
+def test_settings_view_is_read_only_and_reports_the_token(tmp_path, monkeypatch):
     from advanced_github import service
-    calls = {}
-    monkeypatch.setattr(ps, "save_plugin_settings", lambda pid, d, v: calls.update(pid=pid, v=v) or list(v))
-    monkeypatch.setattr(ps, "plugin_settings_fields", lambda pid, d: [{"key": "token", "type": "secret", "has_value": True}])
-    assert service.save_settings({"poll_seconds": 120}) == {"ok": True, "written": ["poll_seconds"]}
-    assert calls == {"pid": "advanced-github", "v": {"poll_seconds": 120}}
-    assert service.settings_fields()["fields"][0]["has_value"] is True
-
-    def refuse(*_):
-        raise ValueError("'token' is a secret")
-    monkeypatch.setattr(ps, "save_plugin_settings", refuse)
-    assert service.save_settings({"token": "x"}) == {"ok": False, "message": "'token' is a secret"}
+    monkeypatch.setattr(core, "settings", lambda: {**core.DEFAULTS, "poll_seconds": 120})
+    monkeypatch.setattr(core, "data_dir", lambda conf=None: tmp_path)
+    monkeypatch.setattr(core, "env_token", lambda: "")
+    out = service.settings_view()
+    assert out["ok"] and out["token_set"] is False and out["mirror"] == str(tmp_path)
+    assert {f["key"]: f["value"] for f in out["fields"]}["poll_seconds"] == 120

@@ -46,7 +46,7 @@ Needs Hermes Agent and Hermes Desktop 1.0 or newer.
 
 ## Configure
 
-The **Settings** button in the page header (also under Settings ▸ Plugins ▸ Advanced GitHub) edits these for the active profile; `hermes plugins config advanced-github` does the same from a terminal.
+The **Settings** button in the page header shows these for the active profile, and **Edit in Settings** opens Hermes' own form for them (Settings ▸ Plugins ▸ Advanced GitHub). `hermes plugins config advanced-github` does the same from a terminal.
 
 Stored under `plugins.entries.advanced-github.settings`:
 
@@ -70,7 +70,7 @@ Stored under `plugins.entries.advanced-github.settings`:
 - **Network:** `api.github.com` only: `GET /notifications`, `GET /user`, `POST /graphql` (read-only queries), and, only when you press a button, `PATCH`/`DELETE /notifications/threads/<id>`, `PUT /notifications/threads/<id>/subscription` and `PUT /notifications` (or `/repos/<repo>/notifications`) for Mark all read. Nothing else, no telemetry, no model calls.
 - **Credentials:** the active profile's `GITHUB_TOKEN` (declared in `requires_env`), read with `agent.secret_scope.get_secret`. Never read from a file or another tool's login, never written anywhere.
 - **Files written:** `<profile home>/plugin-data/advanced-github/github.db` (+ `-wal`/`-shm`), resolved through `get_hermes_home()` on every call; under the root home instead only for a profile that sets `shared_mirror: true`. It holds the mirrored threads, pull request state and poll bookkeeping. It is a cache; deleting it is safe.
-- **Backend:** `GET /api/plugins/advanced-github/items`, `POST /act`, `POST /read-all`, `POST /refresh`, `GET`/`POST /settings` (Hermes' `plugin_settings_fields` / `save_plugin_settings`; secrets refused), inside Hermes' authenticated dashboard mount. After a change it broadcasts `plugin.advanced-github.changed` to connected Desktop windows (no payload).
+- **Backend:** `GET /api/plugins/advanced-github/items`, `POST /act`, `POST /read-all`, `POST /refresh`, `GET /settings` (read only: the profile's settings and whether its token is set), inside Hermes' authenticated dashboard mount. After a change it broadcasts `plugin.advanced-github.changed` to connected Desktop windows (no payload).
 - **Hooks:** one, `on_kanban_dispatch_tick` (at most every 30 s per mirror): settings, mirror path and token are resolved in the hook's profile scope, then the poll runs in a background thread with only those values.
 - **Desktop page (`desktop/plugin.js`):** imports only `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`; talks only to its own backend through `ctx.rest`; opens links with `ctx.os.openExternal`; registers one page, one sidebar row, one palette command and one settings page; polls its backend once a minute for the unread count and pop-ups; keeps its view choices and the pop-up setting in `ctx.storage`.
 - **Commands run:** none.

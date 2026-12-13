@@ -72,20 +72,9 @@ def read_all(body: ReadAll) -> dict:
     return _service().read_all(body.repo)
 
 
-class Settings(BaseModel):
-    values: dict = Field(default_factory=dict)
-
-
 @router.get("/settings")
 def get_settings() -> dict:
-    return _service().settings_fields()
-
-
-@router.post("/settings")
-def post_settings(body: Settings) -> dict:
-    if len(body.values) > 20:
-        return {"ok": False, "message": "too many settings"}
-    return _service().save_settings(body.values)
+    return _service().settings_view()
 
 
 @router.post("/refresh")

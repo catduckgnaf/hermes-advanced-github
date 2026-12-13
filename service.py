@@ -86,30 +86,20 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
             m.close()
 
 
-PLUGIN_DIR = __import__("pathlib").Path(__file__).resolve().parent
+LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
+          "shared_mirror": "Share one mirror across profiles"}
 
 
-def settings_fields() -> dict:
-    """This plugin's settings as Hermes renders them (secrets carry only ``has_value``), for the active
-    profile. Same source as Settings ▸ Plugins."""
+def settings_view() -> dict:
+    """The active profile's settings and whether its token is set, read only. Editing happens in Hermes'
+    own Settings ▸ Plugins form (the page links there), so this plugin never writes config or secrets."""
     try:
-        from hermes_cli.plugins_settings import plugin_settings_fields
-        return {"ok": True, "fields": plugin_settings_fields(core.PLUGIN, PLUGIN_DIR)}
+        conf = core.settings()
+        where = str(core.data_dir(conf))
     except Exception as exc:
-        return {"ok": False, "message": f"settings unavailable: {exc}", "fields": []}
-
-
-def save_settings(values: dict) -> dict:
-    """Write non-secret settings through Hermes' own writer (schema-checked, atomic, active profile)."""
-    try:
-        from hermes_cli.plugins_settings import save_plugin_settings
-        written = save_plugin_settings(core.PLUGIN, PLUGIN_DIR, values)
-    except (ValueError, PermissionError) as exc:
-        return {"ok": False, "message": str(exc)}
-    except Exception as exc:
-        return {"ok": False, "message": f"could not save: {exc}"}
-    broadcast()
-    return {"ok": True, "written": written}
+        return {"ok": False, "message": f"settings unavailable: {exc}"}
+    return {"ok": True, "token_set": bool(core.env_token()), "mirror": where,
+            "fields": [{"key": k, "label": v, "value": conf.get(k)} for k, v in LABELS.items()]}
 
 
 def tick(mirror: Optional[core.Mirror] = None, **_: Any) -> None:

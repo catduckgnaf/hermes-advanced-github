@@ -4,7 +4,7 @@
 
 - **Per-profile mirror.** The mirror now lives in the active profile's home (`plugin-data/advanced-github`), resolved through `get_hermes_home()` on every call. `shared_mirror: true` opts a profile into one mirror under the root home. Existing installs start a fresh mirror on the first poll (it is a cache).
 - **Token through Hermes only.** The token is the profile's `GITHUB_TOKEN` (declared in `requires_env`), read with `get_secret`. The `gh auth token` fallback and the `token_command` setting are gone: a plugin may not borrow another tool's login. Set `GITHUB_TOKEN` per profile.
-- **Settings in the page.** A Settings button in the page header opens the same settings as Settings ▸ Plugins: pop-ups, poll interval, threads kept, shared mirror and whether the token is set. Saved through Hermes' own plugin-settings writer for the active profile.
+- **Settings in the page.** A Settings button in the page header shows pop-ups (editable), and the active profile's poll interval, threads kept, shared mirror and whether its token is set; **Edit in Settings** opens Hermes' own form for the plugin, which stores the token as a secret.
 - **Tick in the hook's scope.** Settings, mirror path and token are resolved in the hook before the background thread starts; the poll is rate-limited per mirror.
 - Catalog banner and a sample-data screenshot (`tools/make_banner.py`, `tools/make_screenshot.py`); README install and update steps.
 
