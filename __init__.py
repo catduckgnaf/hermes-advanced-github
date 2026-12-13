@@ -14,7 +14,7 @@ from typing import Any
 
 from . import core, service
 
-_S: dict[str, Any] = {"last": 0.0}
+_last: dict[str, float] = {}  # per mirror path
 _lock = threading.Lock()
 TICK_SECONDS = 30
 
@@ -23,11 +23,20 @@ def _on_tick(dry_run: bool = False, **_: Any) -> None:
     """At most every ``TICK_SECONDS``, in a thread so a slow GitHub never holds the dispatcher."""
     if dry_run:
         return
+    try:  # resolved here, in the hook's profile scope; the thread gets only finished values
+        conf = core.settings()
+        where = str(core.data_dir(conf))
+    except Exception:
+        return
     with _lock:
-        if time.monotonic() - _S["last"] < TICK_SECONDS:
+        if time.monotonic() - _last.get(where, 0.0) < TICK_SECONDS:
             return
-        _S["last"] = time.monotonic()
-    threading.Thread(target=service.tick, name="advanced-github", daemon=True).start()
+        _last[where] = time.monotonic()
+    try:
+        mirror = core.Mirror(path=where, conf=conf)
+    except Exception:
+        return
+    threading.Thread(target=service.tick, kwargs={"mirror": mirror}, name="advanced-github", daemon=True).start()
 
 
 def _cli_setup(parser: Any) -> None:
