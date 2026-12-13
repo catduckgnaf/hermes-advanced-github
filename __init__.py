@@ -1,0 +1,65 @@
+"""advanced-github: your GitHub notification inbox as its own page in Hermes Desktop.
+
+GitHub has no webhook for notifications, so the gateway polls the Notifications API (conditional requests,
+no faster than GitHub's ``X-Poll-Interval``) into a local mirror. The page (``desktop/plugin.js``, route
+``/advanced-github``) reads it through ``dashboard/plugin_api.py`` and can open, mark read, mark done or
+unsubscribe a thread, which goes straight back to GitHub. One CLI command; one hook (the poll).
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from typing import Any
+
+from . import core, service
+
+_S: dict[str, Any] = {"last": 0.0}
+_lock = threading.Lock()
+TICK_SECONDS = 30
+
+
+def _on_tick(dry_run: bool = False, **_: Any) -> None:
+    """At most every ``TICK_SECONDS``, in a thread so a slow GitHub never holds the dispatcher."""
+    if dry_run:
+        return
+    with _lock:
+        if time.monotonic() - _S["last"] < TICK_SECONDS:
+            return
+        _S["last"] = time.monotonic()
+    threading.Thread(target=service.tick, name="advanced-github", daemon=True).start()
+
+
+def _cli_setup(parser: Any) -> None:
+    sub = parser.add_subparsers(dest="gh_cmd", required=True)
+    sub.add_parser("poll", help="Poll GitHub now and print the result")
+    ls = sub.add_parser("list", help="List notifications from the local mirror")
+    ls.add_argument("--all", action="store_true", help="Include read ones")
+    sub.add_parser("status", help="Last poll, last error, unread count")
+
+
+def _cli(args: Any) -> None:
+    if args.gh_cmd == "poll":
+        out = service.refresh(force=True)
+        print(out.get("result") or out.get("message"))
+        sys.exit(0 if out.get("ok") else 1)
+    with core.Mirror() as m:
+        if args.gh_cmd == "status":
+            st, n = m.status(), m.counts()
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st["last_ok"])) if st["last_ok"] else "never"
+            print(f"login {st['login'] or '?'} · {n['unread']} unread of {n['total']} · last good poll {when}"
+                  f" · every {st['interval']}s")
+            if st["error"]:
+                print(f"last error: {st['error']}")
+            return
+        rows = m.threads("all" if args.all else "unread")
+    for t in rows:
+        print(f"{'*' if t['unread'] else ' '} {t['repo']:<40} {t['type']:<12} {t['reason']:<16} {t['title']}")
+    if not rows:
+        print("Nothing unread." if not args.all else "No notifications.")
+
+
+def register(ctx: Any) -> None:
+    ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
+    ctx.register_cli_command(name="advanced-github", help="Your GitHub notifications: poll, list, status",
+                             setup_fn=_cli_setup, handler_fn=_cli)

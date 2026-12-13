@@ -1,0 +1,169 @@
+"""The mirror against a fake GitHub: polling, categories, pull request state, and actions."""
+import json
+import sys
+
+import pytest
+
+core = sys.modules["advanced_github"].core
+service = sys.modules["advanced_github"].service
+
+API = "https://api.github.com"
+
+
+def note(id_, repo, type_, title, reason="subscribed", unread=True, number=1, comment=False, updated="2026-12-13T10:00:00Z"):
+    kind = {"PullRequest": "pulls", "Issue": "issues"}.get(type_)
+    url = f"{API}/repos/{repo}/{kind}/{number}" if kind else None
+    return {"id": str(id_), "unread": unread, "reason": reason, "updated_at": updated, "last_read_at": None,
+            "repository": {"full_name": repo, "html_url": f"https://github.com/{repo}", "private": False},
+            "subject": {"title": title, "type": type_, "url": url,
+                        "latest_comment_url": f"{API}/repos/{repo}/issues/comments/9" if comment else url}}
+
+
+def pr_node(repo, number, title, ci=None, state="OPEN", author="someone", review=None):
+    return {"number": number, "title": title, "url": f"https://github.com/{repo}/pull/{number}", "state": state,
+            "isDraft": False, "reviewDecision": review, "updatedAt": "2026-12-13T10:00:00Z",
+            "author": {"login": author}, "repository": {"nameWithOwner": repo},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": ci} if ci else None}}]}}
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.notes = []
+        self.prs = {}          # "owner/name#n" -> node
+        self.mine, self.review = [], []
+        self.calls = []
+        self.not_modified = False
+        self.status = None
+
+    def __call__(self, method, url, headers, body):
+        path = url[len(API):]
+        self.calls.append((method, path, headers, json.loads(body) if body else None))
+        if self.status:
+            return self.status, {}, b'{"message": "nope"}'
+        if path == "/user":
+            return 200, {}, json.dumps({"login": "catduck"}).encode()
+        if path.startswith("/notifications?"):
+            if self.not_modified and "If-Modified-Since" in headers:
+                return 304, {"x-poll-interval": "60"}, b""
+            return 200, {"x-poll-interval": "90", "last-modified": "Sat, 13 Dec 2026 10:00:00 GMT"}, json.dumps(self.notes).encode()
+        if path == "/graphql":
+            q = json.loads(body)
+            data = {}
+            for k, v in q["variables"].items():
+                if k.startswith("o"):
+                    i = k[1:]
+                    key = f"{v}/{q['variables']['n' + i]}#{q['variables']['p' + i]}"
+                    data[f"t{i}"] = {"pullRequest": self.prs.get(key)}
+            if "mine: search" in q["query"]:
+                data["mine"] = {"nodes": self.mine}
+                data["review"] = {"nodes": self.review}
+            return 200, {}, json.dumps({"data": data}).encode()
+        return 204, {}, b""
+
+
+@pytest.fixture
+def gh(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "t0ken")
+    fake = FakeGitHub()
+    clock = {"now": 1_800_000_000.0}
+    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: clock["now"], conf=dict(core.DEFAULTS))
+    yield fake, m, clock
+    m.close()
+
+
+def test_html_url_maps_api_urls_to_pages():
+    repo = {"full_name": "o/r", "html_url": "https://github.com/o/r"}
+    assert core.html_url({"url": f"{API}/repos/o/r/pulls/12", "type": "PullRequest"}, repo) == "https://github.com/o/r/pull/12"
+    assert core.html_url({"url": f"{API}/repos/o/r/issues/3", "type": "Issue"}, repo) == "https://github.com/o/r/issues/3"
+    assert core.html_url({"url": None, "type": "CheckSuite"}, repo) == "https://github.com/o/r/actions"
+    assert core.html_url({"url": f"{API}/repos/o/r/releases/77", "type": "Release"}, repo) == "https://github.com/o/r/releases"
+
+
+def test_poll_mirrors_the_inbox_and_sorts_categories(gh):
+    fake, m, _ = gh
+    fake.notes = [note(1, "catduck/mine", "Issue", "Bug", comment=True),
+                  note(2, "other/repo", "PullRequest", "Feature", reason="review_requested", number=5),
+                  note(3, "catduck/mine", "PullRequest", "Fix", reason="author", number=7, unread=False)]
+    fake.prs = {"other/repo#5": pr_node("other/repo", 5, "Feature", ci="SUCCESS"),
+                "catduck/mine#7": pr_node("catduck/mine", 7, "Fix", ci="FAILURE", author="catduck")}
+    assert m.poll() == "changed"
+    assert m.status()["login"] == "catduck" and m.status()["interval"] == 90
+    by_id = {t["id"]: t for t in m.threads("all")}
+    assert set(by_id["1"]["categories"]) == {"all", "mine", "issues", "comments"}
+    assert set(by_id["2"]["categories"]) == {"all", "others", "green"}
+    assert set(by_id["3"]["categories"]) == {"all", "mine", "red"}
+    assert by_id["2"]["url"] == "https://github.com/other/repo/pull/5"
+    assert [t["id"] for t in m.threads("unread")] == ["1", "2"] or {t["id"] for t in m.threads("unread")} == {"1", "2"}
+    assert [t["id"] for t in m.threads("all", "red")] == ["3"]
+    counts = m.counts()
+    assert counts["unread"] == 2 and counts["total"] == 3
+    assert counts["category_unread"]["green"] == 1 and counts["category_unread"]["red"] == 0
+
+
+def test_pull_requests_lists_mine_and_review_requested(gh):
+    fake, m, _ = gh
+    fake.mine = [pr_node("catduck/a", 1, "Mine", ci="PENDING", author="catduck")]
+    fake.review = [pr_node("x/y", 2, "Please look", ci="SUCCESS", review="REVIEW_REQUIRED")]
+    m.poll()
+    prs = m.pull_requests()
+    assert [p["key"] for p in prs["mine"]] == ["catduck/a#1"] and prs["mine"][0]["ci"] == "pending"
+    assert [p["key"] for p in prs["review"]] == ["x/y#2"] and prs["review"][0]["review"] == "review_required"
+
+
+def test_poll_waits_for_the_interval_and_a_304_changes_nothing(gh):
+    fake, m, clock = gh
+    fake.notes = [note(1, "o/r", "Issue", "One")]
+    assert m.poll() == "changed"
+    assert m.poll() == "skipped"
+    clock["now"] += 91
+    fake.not_modified = True
+    fake.notes = []
+    assert m.poll() == "unchanged"
+    assert len(m.threads("all")) == 1
+    clock["now"] += core.FULL_EVERY + 1  # an unconditional refresh drops threads marked done elsewhere
+    assert m.poll() == "changed" and m.threads("all") == []
+
+
+def test_actions_write_back_to_github(gh):
+    fake, m, _ = gh
+    fake.notes = [note(1, "o/r", "Issue", "One"), note(2, "o/r", "Issue", "Two"), note(3, "o/r", "Issue", "Three")]
+    m.poll()
+    assert m.act("1", "read")["ok"]
+    assert m.act("2", "done")["ok"]
+    assert m.act("3", "mute")["ok"]
+    sent = [(c[0], c[1]) for c in fake.calls if c[1].startswith("/notifications/threads")]
+    assert sent == [("PATCH", "/notifications/threads/1"), ("DELETE", "/notifications/threads/2"),
+                    ("PUT", "/notifications/threads/3/subscription"), ("DELETE", "/notifications/threads/3")]
+    assert [t["id"] for t in m.threads("all")] == ["1"] and not m.threads("all")[0]["unread"]
+    assert not m.act("../x", "read")["ok"] and not m.act("1", "rm")["ok"]
+
+
+def test_read_all_and_bad_repo(gh):
+    fake, m, _ = gh
+    fake.notes = [note(1, "o/r", "Issue", "One"), note(2, "p/q", "Issue", "Two")]
+    m.poll()
+    assert m.read_all("o/r")["message"] == "Marked 1 read on GitHub."
+    assert ("PUT", "/repos/o/r/notifications") in [(c[0], c[1]) for c in fake.calls]
+    assert not m.read_all("not a repo")["ok"]
+    assert m.read_all()["ok"] and m.counts()["unread"] == 0
+
+
+def test_errors_are_kept_for_the_page_and_never_raise_from_the_service(gh):
+    fake, m, _ = gh
+    fake.status = 401
+    out = service.refresh(force=True, mirror=m)
+    assert not out["ok"] and "401" in out["message"]
+    assert "401" in m.status()["error"]
+    page = service.items(mirror=m)
+    assert page["threads"] == [] and page["error"]
+    fake.status = None
+    assert service.refresh(force=True, mirror=m)["ok"] and m.status()["error"] is None
+
+
+def test_items_shape(gh):
+    fake, m, _ = gh
+    fake.notes = [note(1, "o/r", "Issue", "One")]
+    page = service.items(category="issues", mirror=m)
+    assert page["category"] == "issues" and [t["id"] for t in page["threads"]] == ["1"]
+    assert [c["id"] for c in page["categories"]] == list(core.CATEGORIES)
+    assert service.items(category="bogus", mirror=m)["category"] == "all"
