@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The first tick for a mirror always polls; the 30-second limit used to count from boot, so a host up for less than 30 s skipped it.
+
 ## 0.1.2
 
 - **Per-profile mirror.** The mirror now lives in the active profile's home (`plugin-data/advanced-github`), resolved through `get_hermes_home()` on every call. `shared_mirror: true` opts a profile into one mirror under the root home. Existing installs start a fresh mirror on the first poll (it is a cache).

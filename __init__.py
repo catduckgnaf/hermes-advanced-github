@@ -29,7 +29,7 @@ def _on_tick(dry_run: bool = False, **_: Any) -> None:
     except Exception:
         return
     with _lock:
-        if time.monotonic() - _last.get(where, 0.0) < TICK_SECONDS:
+        if where in _last and time.monotonic() - _last[where] < TICK_SECONDS:
             return
         _last[where] = time.monotonic()
     try:
