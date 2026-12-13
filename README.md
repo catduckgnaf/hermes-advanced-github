@@ -1,3 +1,5 @@
+![advanced-github](assets/catalog-banner.png)
+
 # Advanced GitHub
 
 Your GitHub notification inbox and your open pull requests, as their own page in Hermes Desktop. It sits in the sidebar as **GitHub** with the unread count (route `/advanced-github`), right under Advanced Inbox if you have it.

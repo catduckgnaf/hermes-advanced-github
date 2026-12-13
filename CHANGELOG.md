@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Catalog banner (`assets/catalog-banner.png`) in the Advanced plugins style, rendered by `tools/make_banner.py`.
+
 ## 0.1.1
 
 - Unread / All moves to the top right, as in the Advanced Inbox. Categories are now All, Comments, Issues, PRs CI failing, PRs CI green and PRs waiting; My repos, Other repos and the separate Pull requests tab are gone.
