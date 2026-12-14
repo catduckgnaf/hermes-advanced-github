@@ -308,7 +308,8 @@ def test_the_page_never_uses_the_foreground_chat():
     for brittle in ("host.composer", "host.newChat", "dispatchEvent", "querySelector", "KeyboardEvent"):
         assert brittle not in SRC, brittle
     assert SRC.count("host.openSession(") == 1 and "function openResult" in SRC
-    assert "host.navigate(" in SRC and SRC.count("host.navigate(") == 1      # only the command palette entry
+    run_code = SRC.split("// Review and agent work")[1].split("function PrActions")[0]
+    assert "host.navigate(" not in run_code and "ctx.os.openExternal" not in run_code
     assert "'/review-plan'" not in SRC and "'/agent-plan'" not in SRC
     api = (ROOT / "dashboard" / "plugin_api.py").read_text()
     assert '"/review-plan"' in api and '"/agent-plan"' in api                # planning routes stay for 1.0.0 callers
@@ -404,6 +405,7 @@ for (const [name, fail] of [['createFails', { 'session.create': 'quota' }], ['su
 }
 
 // ---- following a run: queued, running, then the outcome ------------------------------------------------------------
+let seq = 0
 const follow = async (receipts, extra = {}) => {
   reset({ receipts }); hang = false
   await __t.follow(ctx(), run({ session_id: 's', admission_id: 'adm-1', profile: 'coding', ...extra }))
@@ -416,15 +418,15 @@ out.followCancelled = await follow([{ status: 'started' }, { status: 'terminal',
 out.followCancelRequested = await follow([{ status: 'terminal', outcome: 'interrupted' }], { cancel_requested: true })
 out.followUnknown = await follow([{ status: 'unknown' }])
 reset({ receipts: [{ status: 'started' }], fail: { 'prompt.receipt': 'socket closed' } }); hang = false
-await __t.follow(ctx(), run({ session_id: 's', admission_id: 'adm-1', profile: 'coding' }))
+await __t.follow(ctx(), run({ id: 'lost', session_id: 's', admission_id: 'adm-1', profile: 'coding' }))
 out.followLost = reports().map(r => [r.state, r.detail])
 out.followReleased = methods().filter(m => m === 'retain' || m === 'release'); hang = true
 
 // ---- cancel: through the gateway's interrupt, never a claim the gateway did not make -------------------------------
 reset({ receipts: [{ status: 'terminal', outcome: 'cancelled' }],
-  cancelled: { id: 'r1', state: 'running', cancel_requested: true, profile: 'coding', session_id: 's', admission_id: 'adm-1' } })
+  cancelled: { id: 'c1', state: 'running', cancel_requested: true, profile: 'coding', session_id: 's', admission_id: 'adm-1' } })
 hang = false
-await __t.cancelRun(ctx(), run({ session_id: 's', admission_id: 'adm-1', profile: 'coding' })); await settle(); hang = true
+await __t.cancelRun(ctx(), run({ id: 'c1', session_id: 's', admission_id: 'adm-1', profile: 'coding' })); await settle(); hang = true
 out.cancel = { methods: methods().filter(m => m.startsWith('prompt')), states: reports().map(r => r.state), foreground: foreground() }
 reset({ cancelled: { id: 'r1', state: 'cancelled', admission_id: '' } })
 await __t.cancelRun(ctx(), run())

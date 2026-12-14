@@ -28,7 +28,7 @@ KEEP_ROWS = 500
 ADMISSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
 # Anything that looks like a credential is removed from a reason before it is stored or shown.
 SECRET_RE = re.compile(r"(?i)(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|"
-                       r"(?:bearer|token|authorization|password|secret)[=:\s]+\S+)")
+                       r"authorization[=:\s]+(?:bearer\s+)?\S+|bearer\s+\S+|(?:token|password|secret)[=:\s]+\S+)")
 COLUMNS = ("id", "key", "attempt", "action", "repo", "number", "head", "account", "state", "detail", "profile",
            "session_id", "admission_id", "request_id", "submission_id", "cancel_requested", "created_at",
            "updated_at")

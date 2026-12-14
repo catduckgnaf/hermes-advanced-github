@@ -121,7 +121,7 @@ def test_planning_a_review_only_reads_github_and_never_carries_a_token(env):
     assert plan["target"] == {"type": "profile", "profile": "coding"}
     for forbidden in ("approve", "merge", "request changes", "Never print, copy or write a token"):
         assert forbidden in plan["prompt"]
-    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message"}
+    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message", "head"}
 
 
 def test_review_only_for_a_pull_request_the_page_lists(env):
