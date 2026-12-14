@@ -180,6 +180,33 @@ def test_a_retry_reuses_the_gateway_identity_exactly_when_the_gateway_may_hold_t
     assert same is ENDINGS[how]
 
 
+def test_a_run_claimed_but_never_confirmed_is_closed_and_retried_under_the_same_ids(tmp_path):
+    # The window closed between the claim for sending and the gateway's answer (#14): nothing will report on this
+    # run again, so it must not block its key for hours.
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("review", "o/r", 70, A, now=0)
+    runs.report(run["id"], detail="Sending.", sending=True, now=1)
+    # Still within the time a page takes to ask and ask again: left open, and a second start does not double it.
+    assert runs.start("review", "o/r", 70, A, retry=True, now=1 + runbook.UNCONFIRMED - 1)[0] == "active"
+    # Past it, a plain read closes it, so the row offers Retry without anyone pressing Start first.
+    shown = runs.latest(now=1 + runbook.UNCONFIRMED)["o/r#70"]["review"]
+    assert shown["state"] == "failed" and not shown["active"] and "same request" in shown["detail"]
+    assert runs.active(now=1 + runbook.UNCONFIRMED) == []
+    # Retry asks the gateway again under the same ids, so durable admission returns what it may already hold.
+    started, again = runs.start("review", "o/r", 70, A, retry=True, now=2 + runbook.UNCONFIRMED)
+    assert started == "started"
+    assert (again["request_id"], again["submission_id"]) == (run["request_id"], run["submission_id"])
+
+
+def test_an_admitted_run_is_not_closed_by_the_unconfirmed_window(tmp_path):
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("review", "o/r", 71, A, now=0)
+    runs.report(run["id"], detail="Sending.", sending=True, now=1)
+    runs.report(run["id"], "running", "Sent.", "coding", "s1", "adm1", now=2)
+    assert runs.latest(now=2 + runbook.UNCONFIRMED * 10)["o/r#71"]["review"]["state"] == "running"
+    assert runs.latest(now=2 + runbook.STALE)["o/r#71"]["review"]["state"] == "failed"
+
+
 @pytest.mark.parametrize("state", runbook.TERMINAL)
 def test_an_admitted_run_is_ended_only_by_the_gateways_receipt(tmp_path, state):
     runs = runbook.Runs(tmp_path / "r.db")

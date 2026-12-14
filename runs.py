@@ -23,6 +23,7 @@ TERMINAL = ("completed", "failed", "cancelled")
 STATES = ACTIVE + TERMINAL
 UNSENT = 180             # a run the page never handed to the gateway (window closed mid-start) is closed after this
 STALE = 6 * 3600          # an unfinished run nothing has reported on for this long is closed as failed
+UNCONFIRMED = 600         # a run claimed for sending that the gateway never confirmed is closed (Retry keeps its ids)
 KEEP = 7 * 86400          # finished runs are kept this long (the row shows the latest one)
 KEEP_ROWS = 500
 ADMISSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
@@ -98,15 +99,8 @@ class Runs:
             with closing(self._open()) as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
+                    self._expire(db, now, key)
                     last = db.execute("SELECT * FROM run WHERE key=? ORDER BY attempt DESC LIMIT 1", (key,)).fetchone()
-                    # Claimed for sending but never reported as admitted: the gateway may have it, so only the long
-                    # silence below closes it, never the short unsent window (a retry could send it twice).
-                    unsent = (last and not last["admission_id"] and not last["sending"]
-                              and now - last["updated_at"] >= UNSENT)
-                    if last and last["state"] in ACTIVE and (unsent or now - last["updated_at"] >= STALE):
-                        self._settle(db, last["id"], "failed", "It never reached the gateway." if unsent
-                                     else "No answer from the run for hours; closed.", now)
-                        last = db.execute("SELECT * FROM run WHERE id=?", (last["id"],)).fetchone()
                     # COMMIT, not ROLLBACK: a close made just above (unsent or silent) must stick even when this
                     # call starts nothing.
                     if last and last["state"] in ACTIVE:
@@ -148,6 +142,29 @@ class Runs:
             return "error", None
 
     # ------------------------------------------------------------------ reporting
+
+    @classmethod
+    def _expire(cls, db: sqlite3.Connection, now: float, key: Optional[str] = None) -> None:
+        """Close the open runs nobody can still finish, so none blocks its key. Inside the caller's transaction.
+
+        - Never handed to the gateway (no claim, no admission) for ``UNSENT``: the window closed mid-start.
+        - Claimed for sending but never confirmed (no admission) for ``UNCONFIRMED``: the window closed between
+          the claim and the gateway's answer. The gateway may hold it, and that is safe: the run is settled here,
+          so its Retry keeps the same request and submission ids and durable admission answers with the prompt it
+          already holds (the carry rule in ``start``).
+        - Admitted but silent for ``STALE``."""
+        sql = "SELECT id, admission_id, sending, updated_at FROM run WHERE state IN ('queued','running')"
+        rows = db.execute(sql + (" AND key=?" if key else ""), ((key,) if key else ())).fetchall()
+        for r in rows:
+            # Dated when the rule closed it, not when it was noticed, so a run silent for days is not shown as new.
+            age, at = now - r["updated_at"], r["updated_at"]
+            if not r["admission_id"] and not r["sending"] and age >= UNSENT:
+                cls._settle(db, r["id"], "failed", "It never reached the gateway.", at + UNSENT)
+            elif not r["admission_id"] and r["sending"] and age >= UNCONFIRMED:
+                cls._settle(db, r["id"], "failed", "The gateway never confirmed the request. Retry asks again under "
+                            "the same request, so it is never sent twice.", at + UNCONFIRMED)
+            elif age >= STALE:
+                cls._settle(db, r["id"], "failed", "No answer from the run for hours; closed.", at + STALE)
 
     @staticmethod
     def _settle(db: sqlite3.Connection, rid: str, state: str, detail: str, now: float) -> None:
@@ -254,9 +271,21 @@ class Runs:
 
     # ------------------------------------------------------------------ reading
 
-    def active(self) -> list[dict]:
+    def _expired(self, db: sqlite3.Connection, now: float) -> None:
+        """Apply ``_expire`` before a read, so the page sees a closed run (with Retry) without having to start one."""
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self._expire(db, now)
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+
+    def active(self, now: Optional[float] = None) -> list[dict]:
+        now = time.time() if now is None else now
         try:
             with closing(self._open()) as db:
+                self._expired(db, now)
                 return [dict(r) for r in db.execute("SELECT * FROM run WHERE state IN ('queued','running') ORDER BY created_at")]
         except (sqlite3.Error, OSError):
             return []
@@ -267,6 +296,7 @@ class Runs:
         out: dict[str, dict] = {}
         try:
             with closing(self._open()) as db:
+                self._expired(db, now)
                 rows = db.execute("SELECT * FROM run WHERE updated_at >= ? ORDER BY created_at, attempt", (now - KEEP,)).fetchall()
         except (sqlite3.Error, OSError):
             return {}
