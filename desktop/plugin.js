@@ -174,6 +174,8 @@ const report = (ctx, run, body) => ctx.rest('/run-report', { method: 'POST', bod
   .then(res => { queryClient.invalidateQueries({ queryKey: KEY }); return res }, () => null)
 
 class Cancelled extends Error {}
+class Unconfirmed extends Error {}
+const SUBMIT_TRIES = 4
 
 // A cancel that lands before the page starts sending settles the record as cancelled; read it back right before
 // anything is sent, so a run cancelled while it was starting is never submitted. The last check also claims the
@@ -203,8 +205,21 @@ async function startOn(ctx, route, profile, run, prompt, session) {
     if (!sid) throw new Error('The gateway did not return a session.')
   }
   await stillWanted(ctx, run, true)
-  const sent = await req(route, 'prompt.submit', { session_id: sid, text: prompt, submission_id: run.submission_id })
-  if (!sent?.admission_id) throw new Error('The gateway did not accept the request.')
+  // The gateway's durable admission keys a prompt by session and submission id, so asking again with the same ids
+  // is answered with the admission it already made, never a second prompt. A lost answer is asked again here; if
+  // none comes, the run ends unconfirmed and its Retry keeps these ids (runs.py), so it can still not send twice.
+  let sent = null
+  let lost = null
+  for (let n = 0; n < SUBMIT_TRIES && !sent; n++) {
+    if (n) await wait(ctx, POLL_RUN_MS * n)
+    try {
+      sent = await req(route, 'prompt.submit', { session_id: sid, text: prompt, submission_id: run.submission_id })
+    } catch (err) {
+      lost = err
+    }
+  }
+  if (!sent) throw new Unconfirmed(lost?.message || 'no answer')
+  if (!sent.admission_id) throw new Error('The gateway did not accept the request.')
   return { session_id: sid, admission_id: sent.admission_id }
 }
 
@@ -326,7 +341,9 @@ async function launch(ctx, started) {
   } catch (err) {
     release?.()
     if (err instanceof Cancelled) return { ok: false, why: err.message, cancelled: true }
-    const why = err instanceof Unsupported ? err.message : `Could not start: ${err?.message || 'the gateway refused'}`
+    const why = err instanceof Unsupported ? err.message
+      : err instanceof Unconfirmed ? `The gateway did not confirm the request (${err.message}). Retry asks again under the same request, so it is never sent twice.`
+      : `Could not start: ${err?.message || 'the gateway refused'}`
     await report(ctx, run.id, { state: 'failed', detail: why })
     return { ok: false, why }
   }

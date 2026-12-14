@@ -131,6 +131,24 @@ def test_a_run_claimed_for_sending_is_not_closed_by_the_unsent_window(tmp_path):
     assert runs.start("review", "o/r", 4, A, now=runbook.STALE + 10)[0] == "retry"
 
 
+def test_a_retry_after_an_unconfirmed_send_keeps_the_ids_so_the_gateway_cannot_admit_it_twice(tmp_path):
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, first = runs.start("work", "o/r", 5, A, now=0)
+    runs.report(first["id"], detail="Sending.", sending=True, now=1)
+    runs.report(first["id"], "failed", "The gateway did not confirm the request.", now=2)
+    how, again = runs.start("work", "o/r", 5, A, retry=True, now=3)
+    assert how == "started" and again["id"] != first["id"]
+    assert (again["request_id"], again["submission_id"]) == (first["request_id"], first["submission_id"])
+    # A run that never claimed sending, or whose admission is known, gets fresh ids on retry.
+    runs.report(again["id"], "running", session_id="s1", admission_id="adm1", now=4)
+    runs.report(again["id"], "failed", "The run ended: failed.", now=5)
+    _, third = runs.start("work", "o/r", 5, A, retry=True, now=6)
+    assert third["submission_id"] != again["submission_id"]
+    runs.report(third["id"], "failed", "Could not start.", now=7)
+    _, fourth = runs.start("work", "o/r", 5, A, retry=True, now=8)
+    assert fourth["submission_id"] != third["submission_id"]
+
+
 def test_cancel_before_sending_settles_here_and_after_sending_waits_for_the_gateway(tmp_path):
     runs = runbook.Runs(tmp_path / "r.db")
     _, unsent = runs.start("review", "o/r", 1, A, now=1)
@@ -472,10 +490,16 @@ for (const [name, receipts, fail] of [['cancelledByGateway', [{ status: 'termina
 
 // ---- start failures end in failed with a reason ---------------------------------------------------------------
 for (const [name, fail] of [['createFails', { 'session.create': 'quota' }], ['submitFails', { 'prompt.submit': 'queue full' }]]) {
-  reset({ fail })
-  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
-  out[name] = { ok: res.ok, why: res.why, last: reports().at(-1), released: methods().includes('release'), foreground: foreground() }
+  reset({ fail }); hang = false
+  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) }); hang = true
+  out[name] = { ok: res.ok, why: res.why, last: reports().at(-1), released: methods().includes('release'), foreground: foreground(),
+    submits: calls.filter(c => c[0] === 'prompt.submit').map(c => c[1].submission_id) }
 }
+// The answer to the submit is lost once: asked again under the same ids, the gateway's admission is used, no second prompt.
+reset({ failTimes: { 'prompt.submit': 1 } }); hang = false
+out.submitLostOnce = await launch(ctx(), { run: run({ id: 'lost-once' }), plan: plan({ type: 'profile', profile: 'coding' }) }); hang = true
+out.submitLostOnceIds = calls.filter(c => c[0] === 'prompt.submit').map(c => [c[1].session_id, c[1].submission_id])
+out.submitLostOnceStates = reports().filter(r => r.state).map(r => [r.state, r.admission_id ?? null])
 
 // ---- following a run: queued, running, then the outcome ------------------------------------------------------------
 let seq = 0
@@ -662,6 +686,17 @@ def test_start_failures_end_failed_with_a_reason_and_release_the_socket(page):
         got = page[name]
         assert got["ok"] is False and got["foreground"] == 0 and text in got["why"]
         assert got["last"]["state"] == "failed" and text in got["last"]["detail"] and got["released"] is True
+
+
+@needs_node
+def test_a_lost_submit_answer_is_asked_again_under_the_same_ids_and_never_sends_twice(page):
+    # Every attempt uses the run's one submission id, so the gateway answers a repeat with the admission it made.
+    assert page["submitFails"]["submits"] == ["sub1"] * 4
+    assert "Retry asks again under the same request" in page["submitFails"]["why"]
+    assert page["submitLostOnce"]["ok"] is True
+    assert page["submitLostOnceIds"] == [["hidden-1", "sub1"], ["hidden-1", "sub1"]]
+    assert page["submitLostOnceStates"][0] == ["running", "adm-1"]
+    assert all(s != "failed" for s, _ in page["submitLostOnceStates"])
 
 
 @needs_node

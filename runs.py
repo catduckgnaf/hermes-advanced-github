@@ -115,11 +115,18 @@ class Runs:
                         return "retry", dict(last)
                     attempt = (last["attempt"] if last else 0) + 1
                     rid = f"r{_hex(key)[:12]}-{attempt}"
+                    # The last attempt was claimed for sending but no admission was ever recorded (the gateway's
+                    # answer was lost, or the window closed mid-send): the gateway may hold it. The retry keeps that
+                    # attempt's request and submission ids, so the gateway's durable admission answers it with the
+                    # prompt it already took, if it took one, instead of admitting a second.
+                    carry = bool(last and last["sending"] and not last["admission_id"])
+                    request_id = last["request_id"] if carry else _hex(rid, "request")[:32]
+                    submission_id = last["submission_id"] if carry else _hex(rid, "submission")[:32]
                     db.execute("INSERT INTO run(id, key, attempt, action, repo, number, head, account, state, detail, "
                                "request_id, submission_id, created_at, updated_at) "
                                "VALUES(?,?,?,?,?,?,?,?,'queued','Queued.',?,?,?,?)",
                                (rid, key, attempt, action, repo, int(number), head, account or "",
-                                _hex(rid, "request")[:32], _hex(rid, "submission")[:32], now, now))
+                                request_id, submission_id, now, now))
                     cutoff = now - KEEP
                     db.execute("DELETE FROM run WHERE state IN ('completed','failed','cancelled') AND updated_at < ?", (cutoff,))
                     db.execute("DELETE FROM run WHERE id NOT IN (SELECT id FROM run ORDER BY updated_at DESC LIMIT ?)", (KEEP_ROWS,))
