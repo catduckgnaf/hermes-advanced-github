@@ -36,6 +36,8 @@ class FakeGitHub:
         self.not_modified = False
         self.status = None
         self.live = {}         # "owner/name#n" -> live state for GET /repos/o/r/pulls/n (default open)
+        self.unread_notifications = None
+        self.fail_repos = set()
 
     def __call__(self, method, url, headers, body):
         path = url[len(API):]
@@ -45,9 +47,15 @@ class FakeGitHub:
         if path == "/user":
             return 200, {}, json.dumps({"login": getattr(self, "login", "catduck")}).encode()
         if path.startswith("/notifications?"):
+            if "all=false" in path:
+                notes = self.unread_notifications if self.unread_notifications is not None else [n for n in self.notes if n["unread"]]
+                return 200, {}, json.dumps(notes).encode()
             if self.not_modified and "If-Modified-Since" in headers:
                 return 304, {"x-poll-interval": "60"}, b""
             return 200, {"x-poll-interval": "90", "last-modified": "Sat, 13 Dec 2026 10:00:00 GMT"}, json.dumps(self.notes).encode()
+        m = re.match(r"^/repos/([^/]+/[^/]+)/notifications$", path)
+        if method == "PUT" and m and m.group(1) in self.fail_repos:
+            return 500, {}, b'{"message": "simulated failure"}'
         if path == "/graphql":
             q = json.loads(body)
             data = {}
@@ -253,6 +261,35 @@ def test_ignored_repositories_are_hidden_and_cannot_be_mutated(gh):
     after = len([call for call in fake.calls if call[0] in ("PATCH", "DELETE", "PUT")])
     assert after == before
     assert m.db.execute("SELECT count(*) FROM thread").fetchone()[0] == 3
+
+
+def test_global_read_all_finds_unmirrored_unread_repositories_and_preserves_ignored(gh):
+    fake, m, _ = gh
+    m.conf["ignored_repositories"] = "hidden/repo"
+    fake.notes = [note(1, "visible/mirrored", "Issue", "Mirrored")]
+    m.poll()
+    fake.unread_notifications = [note(1, "visible/mirrored", "Issue", "Mirrored"),
+                                 note(2, "visible/unmirrored", "Issue", "Outside mirror"),
+                                 note(3, "hidden/repo", "Issue", "Ignored")]
+
+    result = m.read_all()
+
+    assert result["ok"]
+    requests = [call[1] for call in fake.calls if call[0] == "PUT" and "/notifications" in call[1]]
+    assert requests == ["/repos/visible/mirrored/notifications", "/repos/visible/unmirrored/notifications"]
+
+
+def test_global_read_all_reports_partial_repository_failures(gh):
+    fake, m, _ = gh
+    fake.unread_notifications = [note(1, "a/success", "Issue", "Success"),
+                                 note(2, "b/failure", "Issue", "Failure")]
+    fake.fail_repos.add("b/failure")
+
+    result = m.read_all()
+
+    assert not result["ok"]
+    assert "Marked notifications read in 1 repositories" in result["message"]
+    assert "failed in 1: b/failure: GitHub PUT" in result["message"]
 
 
 def test_ignored_repository_names_are_normalized_and_empty_by_default():

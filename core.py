@@ -800,10 +800,28 @@ class Mirror:
                 return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
             targets = [repo]
         else:
-            targets = [r[0] for r in self.db.execute("SELECT DISTINCT repo FROM thread WHERE unread=1")
-                       if not is_ignored_repo(self.conf, r[0])]
-        n = 0
+            targets, page = set(), 1
+            while True:
+                _, headers, notifications = self._call(
+                    "GET", f"/notifications?all=false&per_page={PAGE}&page={page}")
+                for notification in notifications if isinstance(notifications, list) else []:
+                    repo_name = ((notification.get("repository") or {}).get("full_name") or "")
+                    if REPO_RE.match(repo_name) and not is_ignored_repo(self.conf, repo_name):
+                        targets.add(repo_name)
+                if 'rel="next"' not in (headers.get("link") or ""):
+                    break
+                page += 1
+            targets = sorted(targets)
+        n, completed, failed = 0, 0, []
         for target in targets:
-            self._call("PUT", f"/repos/{target}/notifications", body={"last_read_at": stamp})
+            try:
+                self._call("PUT", f"/repos/{target}/notifications", body={"last_read_at": stamp})
+            except GitHubError as exc:
+                failed.append(f"{target}: {exc}")
+                continue
+            completed += 1
             n += self.db.execute("UPDATE thread SET unread=0 WHERE repo=? AND unread=1", (target,)).rowcount
+        if failed:
+            return {"ok": False, "message": f"Marked notifications read in {completed} repositories; "
+                    f"failed in {len(failed)}: {'; '.join(failed)}"}
         return {"ok": True, "message": f"Marked {n} read on GitHub."}
