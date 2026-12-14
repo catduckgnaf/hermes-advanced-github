@@ -93,6 +93,22 @@ def test_state_only_moves_forward_and_a_finished_run_never_changes(tmp_path):
     assert runs.report("nope", "failed") is None
 
 
+def test_a_cancel_after_the_claim_for_sending_only_asks_and_the_gateway_settles_it(tmp_path):
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("review", "o/r", 2, A, now=1)
+    claimed = runs.report(run["id"], detail="Sending.", sending=True, now=2)
+    assert claimed["state"] == "queued" and "sending" not in runbook.public(claimed)
+    row = runs.cancel(run["id"], now=3)                       # between the claim and the gateway's admission
+    assert row["state"] == "queued" and row["cancel_requested"] == 1 and runbook.public(row)["active"] is True
+    done = runs.report(run["id"], "running", "Sent.", "coding", "s1", "adm1", now=4)
+    assert done["state"] == "running" and runbook.public(done)["cancel_requested"] is True
+    assert runs.report(run["id"], "completed", "Finished.", now=5)["state"] == "completed"
+    _, other = runs.start("work", "o/r", 2, A, now=1)
+    assert runs.cancel(other["id"], now=2)["state"] == "cancelled"
+    claimed = runs.report(other["id"], detail="Sending.", sending=True, now=3)   # too late: the run is over
+    assert claimed["state"] == "cancelled"
+
+
 def test_cancel_before_sending_settles_here_and_after_sending_waits_for_the_gateway(tmp_path):
     runs = runbook.Runs(tmp_path / "r.db")
     _, unsent = runs.start("review", "o/r", 1, A, now=1)
@@ -361,8 +377,13 @@ const ctx = () => ({ setTimeout: fn => { if (!hang) fn(); return 0 }, rest: asyn
   if (path === '/run-start') return scripted.start
   if (path === '/run-report') {
     let state = opts.body.state || 'running'
-    if (scripted.cancelOn && (opts.body.detail === 'Sending.' || opts.body.state === 'running') && ++scripted.seen === scripted.cancelOn) state = 'cancelled'
-    return { ok: true, run: { id: opts.body.run, state } }
+    let asked = false
+    if (scripted.cancelOn && (opts.body.detail === 'Sending.' || opts.body.state === 'running') && ++scripted.seen === scripted.cancelOn) {
+      // Before the claim for sending the backend settles the run; after it, a cancel only asks and the run stays open.
+      if (opts.body.state === 'running') asked = true
+      else state = 'cancelled'
+    }
+    return { ok: true, run: { id: opts.body.run, state, cancel_requested: asked } }
   }
   if (path === '/run-cancel') return { ok: true, run: scripted.cancelled }
   return { ok: true }
@@ -412,7 +433,18 @@ for (const at of [1, 2, 3]) {
   reset({ cancelOn: at })
   const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
   out[`cancelAt${at}`] = { ok: res.ok, cancelled: !!res.cancelled, methods: methods().filter(m => !['retain', 'release'].includes(m)),
-    failedReports: reports().filter(r => r.state === 'failed').length, foreground: foreground(), released: methods().includes('release') }
+    failedReports: reports().filter(r => r.state === 'failed').length, foreground: foreground(), released: methods().includes('release'),
+    claims: reports().filter(r => r.sending === true).length, endStates: reports().filter(r => r.state && r.state !== 'running').map(r => r.state) }
+}
+// Asked to cancel in the instant after the claim: the admitted prompt is interrupted and the receipt, not the
+// request, decides the end state (the gateway may refuse the cancel or the prompt may have finished anyway).
+for (const [name, receipts, fail] of [['cancelledByGateway', [{ status: 'terminal', outcome: 'cancelled' }], {}],
+  ['finishedAnyway', [{ status: 'terminal', outcome: 'completed' }], {}],
+  ['cancelRefused', [{ status: 'terminal', outcome: 'completed' }], { 'prompt.cancel': 'refused' }]]) {
+  reset({ cancelOn: 3, receipts, fail }); hang = false
+  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) }); hang = true
+  out[name] = { ok: res.ok, note: res.note, methods: methods().filter(m => !['retain', 'release'].includes(m)),
+    endStates: reports().filter(r => r.state && r.state !== 'running').map(r => r.state), cancelRequested: reports().at(-1)?.state }
 }
 
 // ---- start failures end in failed with a reason ---------------------------------------------------------------
@@ -576,10 +608,17 @@ def test_a_cancel_during_startup_never_sends_and_stops_anything_already_admitted
     for got in (first, second):
         assert got["ok"] is False and got["cancelled"] is True and got["failedReports"] == 0
         assert "prompt.submit" not in got["methods"] and got["foreground"] == 0 and got["released"] is True
-    # Cancelled in the instant after admission: the admitted prompt is interrupted, and the run is not followed.
-    assert third["ok"] is False and third["cancelled"] is True and third["failedReports"] == 0
-    assert third["methods"] == ["runtime.describe", "session.create", "prompt.submit", "prompt.cancel"]
-    assert third["foreground"] == 0 and third["released"] is True
+    for got in (first, second):
+        assert got["claims"] == (0 if got is first else 1)
+    # Asked in the instant after the run was claimed: the admitted prompt is interrupted and the gateway's receipt
+    # (not the request) settles the run, so a refused cancel or a prompt that finished anyway is never "Cancelled".
+    assert third["ok"] is True and third["failedReports"] == 0 and third["foreground"] == 0
+    assert third["methods"][:4] == ["runtime.describe", "session.create", "prompt.submit", "prompt.cancel"]
+    assert "prompt.receipt" in third["methods"] and third["claims"] == 1 and third["endStates"] == []
+    assert page["cancelledByGateway"]["endStates"] == ["cancelled"]
+    assert page["finishedAnyway"]["endStates"] == ["completed"]
+    assert page["cancelRefused"]["endStates"] == ["completed"] and page["cancelRefused"]["ok"] is True
+    assert "Cancelling" in page["cancelledByGateway"]["note"]
 
 
 @needs_node

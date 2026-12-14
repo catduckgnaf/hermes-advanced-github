@@ -291,11 +291,11 @@ def run_start(action: Any, repo: Any, number: Any, account: Optional[str] = None
 
 
 def run_report(run_id: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,
-               admission_id: Any = None, runs: Optional[runbook.Runs] = None) -> dict:
+               admission_id: Any = None, sending: Any = False, runs: Optional[runbook.Runs] = None) -> dict:
     """The page says how a run is going. Only a known run can change, a finished one never does."""
     if not isinstance(run_id, str) or not run_id:
         return {"ok": False, "message": "Not a run."}
-    row = _runs(runs).report(run_id, state, detail, profile, session_id, admission_id)
+    row = _runs(runs).report(run_id, state, detail, profile, session_id, admission_id, sending=sending is True)
     if not row:
         return {"ok": False, "message": "Unknown run."}
     broadcast()

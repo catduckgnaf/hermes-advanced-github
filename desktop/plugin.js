@@ -175,10 +175,12 @@ const report = (ctx, run, body) => ctx.rest('/run-report', { method: 'POST', bod
 
 class Cancelled extends Error {}
 
-// A cancel that lands before the gateway admits the run settles the record as cancelled; read it back right
-// before anything is sent, so a run cancelled while it was starting is never submitted.
-async function stillWanted(ctx, run) {
-  const now = await report(ctx, run.id, { detail: 'Sending.' })
+// A cancel that lands before the page starts sending settles the record as cancelled; read it back right before
+// anything is sent, so a run cancelled while it was starting is never submitted. The last check also claims the
+// run for sending, in the same step on the backend: a cancel after that cannot end the record, it only asks, and
+// the gateway's receipt then decides how the run ended.
+async function stillWanted(ctx, run, claim = false) {
+  const now = await report(ctx, run.id, { detail: 'Sending.', ...(claim ? { sending: true } : {}) })
   if (now?.run && now.run.state !== 'queued' && now.run.state !== 'running') throw new Cancelled('Cancelled before it was sent.')
 }
 
@@ -200,7 +202,7 @@ async function startOn(ctx, route, profile, run, prompt, session) {
     sid = made?.session_id
     if (!sid) throw new Error('The gateway did not return a session.')
   }
-  await stillWanted(ctx, run)
+  await stillWanted(ctx, run, true)
   const sent = await req(route, 'prompt.submit', { session_id: sid, text: prompt, submission_id: run.submission_id })
   if (!sent?.admission_id) throw new Error('The gateway did not accept the request.')
   return { session_id: sid, admission_id: sent.admission_id }
@@ -280,19 +282,25 @@ async function launch(ctx, started) {
     }
     const logged = await report(ctx, run.id, { state: 'running', detail: `Sent to ${used}.${note}`, profile: used,
       session_id: where.session_id, admission_id: where.admission_id })
-    if (logged?.run?.state === 'cancelled') {
-      // A cancel landed in the instant between the last check and the gateway's admission: stop what was admitted.
+    const asked = logged?.run?.cancel_requested === true
+    const over = logged?.run && logged.run.state !== 'queued' && logged.run.state !== 'running'
+    if (asked || over) {
+      // A cancel landed after the run was claimed for sending, before the gateway admitted it: stop what was admitted.
+      // The record stays open and the gateway's receipt decides how it ended, so a refused cancel or a prompt that
+      // finished anyway is never shown as Cancelled.
       try {
         await host.requestProfile(live, 'prompt.cancel', { profile: used, session_id: where.session_id, admission_id: where.admission_id })
-      } catch { /* the record already says cancelled; nothing else to report */ }
-      release?.()
-      release = null
-      return { ok: false, why: 'Cancelled before it was sent.', cancelled: true }
+      } catch { /* the receipt below says what really happened */ }
+      if (over) {
+        release?.()
+        release = null
+        return { ok: false, why: 'Cancelled before it was sent.', cancelled: true }
+      }
     }
     const handoff = release
     release = null
-    void follow(ctx, { ...run, profile: used, session_id: where.session_id, admission_id: where.admission_id }, handoff)
-    return { ok: true, note }
+    void follow(ctx, { ...run, profile: used, session_id: where.session_id, admission_id: where.admission_id, cancel_requested: asked }, handoff)
+    return { ok: true, note: asked ? `${note} Cancelling.` : note }
   } catch (err) {
     release?.()
     if (err instanceof Cancelled) return { ok: false, why: err.message, cancelled: true }

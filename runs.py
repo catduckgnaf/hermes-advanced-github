@@ -31,7 +31,7 @@ SECRET_RE = re.compile(r"(?i)(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]
                        r"authorization[=:\s]+(?:bearer\s+)?\S+|bearer\s+\S+|(?:token|password|secret)[=:\s]+\S+)")
 COLUMNS = ("id", "key", "attempt", "action", "repo", "number", "head", "account", "state", "detail", "profile",
            "session_id", "admission_id", "request_id", "submission_id", "cancel_requested", "created_at",
-           "updated_at")
+           "updated_at")  # ``sending`` stays in the file and out of the page's view
 
 
 def runs_path() -> Path:
@@ -74,6 +74,8 @@ class Runs:
                    "profile TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', "
                    "admission_id TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL, submission_id TEXT NOT NULL, "
                    "cancel_requested INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+        if "sending" not in {r["name"] for r in db.execute("PRAGMA table_info(run)")}:
+            db.execute("ALTER TABLE run ADD COLUMN sending INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE INDEX IF NOT EXISTS run_key ON run(key, attempt)")
         return db
 
@@ -142,11 +144,13 @@ class Runs:
             return None
 
     def report(self, rid: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,
-               admission_id: Any = None, now: Optional[float] = None) -> Optional[dict]:
+               admission_id: Any = None, sending: bool = False, now: Optional[float] = None) -> Optional[dict]:
         """Record how a run is going and answer the record as it now stands (``None`` for an unknown run or a file
         that cannot be used). A finished run never changes again, so two windows reporting the same run cannot
         disagree: the first terminal answer wins. ``queued`` never follows ``running``. Ids are checked; a reason
-        is stripped of anything that looks like a credential."""
+        is stripped of anything that looks like a credential. ``sending`` is the page claiming the run right before
+        it submits the prompt: from then on a cancel only asks (``cancel_requested``) and the run stays open until
+        the gateway's receipt says how it ended; a run already cancelled answers as cancelled and is not claimed."""
         now = time.time() if now is None else now
         try:
             with closing(self._open()) as db:
@@ -160,6 +164,8 @@ class Runs:
                         db.execute("ROLLBACK")
                         return dict(row)
                     sets, args = [], []
+                    if sending is True:
+                        sets.append("sending=1")
                     if state in STATES and not (state == "queued" and row["state"] == "running"):
                         sets.append("state=?")
                         args.append(state)
@@ -187,14 +193,14 @@ class Runs:
             return None
 
     def cancel(self, rid: Any, now: Optional[float] = None) -> Optional[dict]:
-        """The user asked to cancel. A run that has not reached the gateway yet (no admission) is cancelled here and
-        the page stops before sending; one that has is marked ``cancel_requested`` and stays as it is until the
-        gateway says it ended, so the row never claims a cancellation that did not happen."""
+        """The user asked to cancel. A run the page has not started sending (no claim, no admission) is cancelled here
+        and the page stops before sending; one it is sending or has sent is marked ``cancel_requested`` and stays as
+        it is until the gateway says it ended, so the row never claims a cancellation that did not happen."""
         now = time.time() if now is None else now
         row = self.get(rid)
         if not row or row["state"] in TERMINAL:
             return row
-        if not row["admission_id"]:
+        if not row["admission_id"] and not row["sending"]:
             return self.report(rid, "cancelled", "Cancelled before it was sent.", now=now)
         try:
             with closing(self._open()) as db:

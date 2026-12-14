@@ -116,6 +116,7 @@ class RunReport(BaseModel):
     profile: Optional[str] = Field(default=None, max_length=64)
     session_id: Optional[str] = Field(default=None, max_length=160)
     admission_id: Optional[str] = Field(default=None, max_length=160)
+    sending: bool = False
 
 
 class RunRef(BaseModel):
@@ -138,7 +139,7 @@ def runs_active() -> dict:
 
 @router.post("/run-report")
 def run_report(body: RunReport) -> dict:
-    return _service().run_report(body.run, body.state, body.detail, body.profile, body.session_id, body.admission_id)
+    return _service().run_report(body.run, body.state, body.detail, body.profile, body.session_id, body.admission_id, body.sending)
 
 
 @router.post("/run-cancel")
