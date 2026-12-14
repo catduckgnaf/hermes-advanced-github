@@ -102,7 +102,7 @@ def test_a_cancel_after_the_claim_for_sending_only_asks_and_the_gateway_settles_
     assert row["state"] == "queued" and row["cancel_requested"] == 1 and runbook.public(row)["active"] is True
     done = runs.report(run["id"], "running", "Sent.", "coding", "s1", "adm1", now=4)
     assert done["state"] == "running" and runbook.public(done)["cancel_requested"] is True
-    assert runs.report(run["id"], "completed", "Finished.", now=5)["state"] == "completed"
+    assert runs.report(run["id"], "completed", "Finished.", receipt=True, now=5)["state"] == "completed"
     _, other = runs.start("work", "o/r", 2, A, now=1)
     assert runs.cancel(other["id"], now=2)["state"] == "cancelled"
     claimed = runs.report(other["id"], detail="Sending.", sending=True, now=3)   # too late: the run is over
@@ -131,22 +131,72 @@ def test_a_run_claimed_for_sending_is_not_closed_by_the_unsent_window(tmp_path):
     assert runs.start("review", "o/r", 4, A, now=runbook.STALE + 10)[0] == "retry"
 
 
-def test_a_retry_after_an_unconfirmed_send_keeps_the_ids_so_the_gateway_cannot_admit_it_twice(tmp_path):
+# The rule every review round on this feature came back to: a run that may be in the gateway is never shown as over,
+# and never retried as new work, on anything but the gateway's own receipt. These two tests walk every way a run can
+# end and check the rule for each, rather than one race at a time.
+
+def _ended(runs, how, number):
+    """Open a run and end it one way; answer (run, whether it may be in the gateway, whether the gateway said so)."""
+    _, run = runs.start("work", "o/r", number, A, now=0)
+    rid = run["id"]
+    claim = lambda: runs.report(rid, detail="Sending.", sending=True, now=1)
+    admit = lambda: runs.report(rid, "running", "Sent.", "coding", "s1", "adm1", now=2)
+    if how == "refused before sending":
+        runs.report(rid, "failed", "No durable admission.", now=1)
+    elif how == "cancelled before sending":
+        runs.cancel(rid, now=1)
+    elif how == "unsent window":
+        runs.start("work", "o/r", number, A, now=runbook.UNSENT + 5)
+    elif how == "submit answer lost":
+        claim(); runs.report(rid, "failed", "The gateway did not confirm the request.", now=3)
+    elif how == "window closed mid-send":
+        claim(); runs.start("work", "o/r", number, A, now=runbook.STALE + 5)
+    elif how == "admitted, then silence":
+        claim(); admit(); runs.start("work", "o/r", number, A, now=runbook.STALE + 5)
+    elif how == "admitted, gateway failed it":
+        claim(); admit(); runs.report(rid, "failed", "The run ended: failed.", receipt=True, now=3)
+    elif how == "admitted, gateway cancelled it":
+        claim(); admit(); runs.report(rid, "cancelled", "Cancelled.", receipt=True, now=3)
+    return runs.get(rid)
+
+
+ENDINGS = {  # how it ended -> may the gateway hold it without having said how it ended?
+    "refused before sending": False, "cancelled before sending": False, "unsent window": False,
+    "submit answer lost": True, "window closed mid-send": True, "admitted, then silence": True,
+    "admitted, gateway failed it": False, "admitted, gateway cancelled it": False,
+}
+
+
+@pytest.mark.parametrize("how", list(ENDINGS))
+def test_a_retry_reuses_the_gateway_identity_exactly_when_the_gateway_may_hold_the_run(tmp_path, how):
     runs = runbook.Runs(tmp_path / "r.db")
-    _, first = runs.start("work", "o/r", 5, A, now=0)
-    runs.report(first["id"], detail="Sending.", sending=True, now=1)
-    runs.report(first["id"], "failed", "The gateway did not confirm the request.", now=2)
-    how, again = runs.start("work", "o/r", 5, A, retry=True, now=3)
-    assert how == "started" and again["id"] != first["id"]
-    assert (again["request_id"], again["submission_id"]) == (first["request_id"], first["submission_id"])
-    # A run that never claimed sending, or whose admission is known, gets fresh ids on retry.
-    runs.report(again["id"], "running", session_id="s1", admission_id="adm1", now=4)
-    runs.report(again["id"], "failed", "The run ended: failed.", now=5)
-    _, third = runs.start("work", "o/r", 5, A, retry=True, now=6)
-    assert third["submission_id"] != again["submission_id"]
-    runs.report(third["id"], "failed", "Could not start.", now=7)
-    _, fourth = runs.start("work", "o/r", 5, A, retry=True, now=8)
-    assert fourth["submission_id"] != third["submission_id"]
+    first = _ended(runs, how, 50)
+    assert first["state"] in runbook.TERMINAL
+    started, again = runs.start("work", "o/r", 50, A, retry=True, now=runbook.STALE + 10)
+    assert started == "started" and again["id"] != first["id"]
+    same = (again["request_id"], again["submission_id"]) == (first["request_id"], first["submission_id"])
+    # Same ids: the gateway's durable admission answers with the prompt it already holds, so nothing runs twice.
+    # Fresh ids only once nothing was sent or the gateway itself said the run is over.
+    assert same is ENDINGS[how]
+
+
+@pytest.mark.parametrize("state", runbook.TERMINAL)
+def test_an_admitted_run_is_ended_only_by_the_gateways_receipt(tmp_path, state):
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("review", "o/r", 60, A, now=0)
+    runs.report(run["id"], detail="Sending.", sending=True, now=1)
+    runs.report(run["id"], "running", "Sent.", "coding", "s1", "adm1", now=2)
+    # Lost contact, an unrecognized answer, a refused cancel: whatever the page concludes, the run stays open.
+    held = runs.report(run["id"], state, "The page's own conclusion.", now=3)
+    assert held["state"] == "running" and held["detail"] == "The page's own conclusion."
+    assert runs.start("review", "o/r", 60, A, retry=True, now=4)[0] == "active"      # so no Retry either
+    done = runs.report(run["id"], state, "From the receipt.", receipt=True, now=5)
+    assert done["state"] == state and done["settled_by"] == "gateway"
+    # The admission arriving with the terminal report (its first report was lost) still counts as the gateway's.
+    _, late = runs.start("review", "o/r", 61, A, now=0)
+    runs.report(late["id"], detail="Sending.", sending=True, now=1)
+    row = runs.report(late["id"], state, "From the receipt.", "coding", "s1", "adm2", receipt=True, now=2)
+    assert row["state"] == state and row["settled_by"] == "gateway" and row["admission_id"] == "adm2"
 
 
 def test_cancel_before_sending_settles_here_and_after_sending_waits_for_the_gateway(tmp_path):
@@ -157,7 +207,7 @@ def test_cancel_before_sending_settles_here_and_after_sending_waits_for_the_gate
     runs.report(sent["id"], "running", session_id="s1", admission_id="adm1", profile="coding", now=2)
     row = runs.cancel(sent["id"], now=3)
     assert row["state"] == "running" and row["cancel_requested"] == 1  # not called cancelled until the gateway says so
-    assert runs.report(sent["id"], "cancelled", "Cancelled.", now=4)["state"] == "cancelled"
+    assert runs.report(sent["id"], "cancelled", "Cancelled.", receipt=True, now=4)["state"] == "cancelled"
     assert runs.cancel(sent["id"])["state"] == "cancelled"                # already over: nothing changes
     assert runs.cancel("nope") is None
 
@@ -326,7 +376,8 @@ def test_report_cancel_and_active_through_the_service(env):
     assert service.run_report(run["id"], "running", "Sent to coding.", "coding", "sess-1", "adm-1", runs=runs)["run"]["state"] == "running"
     assert [r["id"] for r in service.run_active(runs)["runs"]] == [run["id"]]
     assert service.run_cancel(run["id"], runs=runs)["run"]["cancel_requested"] is True
-    assert service.run_report(run["id"], "cancelled", "Cancelled.", runs=runs)["run"]["state"] == "cancelled"
+    assert service.run_report(run["id"], "cancelled", "Cancelled.", runs=runs)["run"]["state"] == "running"   # not the gateway's word
+    assert service.run_report(run["id"], "cancelled", "Cancelled.", runs=runs, receipt=True)["run"]["state"] == "cancelled"
     assert service.run_active(runs)["runs"] == []
     for bad in (None, "", 5):
         assert not service.run_report(bad)["ok"] and not service.run_cancel(bad)["ok"]
@@ -441,7 +492,7 @@ reset()
 out.review = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
 out.reviewCalls = calls.filter(c => !['retain', 'release', 'prompt.receipt'].includes(c[0])).map(c => [c[0], c[1]])
 out.reviewForeground = foreground()
-out.reviewReports = reports().filter(r => r.session_id).map(r => [r.state, r.session_id, r.admission_id, r.profile])
+out.reviewReports = reports().filter(r => r.session_id && String(r.detail).startsWith('Sent')).map(r => [r.state, r.session_id, r.admission_id, r.profile])
 
 // ---- the recorded session: resumed in the background, no new session ---------------------------------------
 reset()
@@ -514,6 +565,11 @@ out.followFailed = await follow([{ status: 'started' }, { status: 'terminal', ou
 out.followCancelled = await follow([{ status: 'started' }, { status: 'terminal', outcome: 'cancelled' }])
 out.followCancelRequested = await follow([{ status: 'terminal', outcome: 'interrupted' }], { cancel_requested: true })
 out.followUnknown = await follow([{ status: 'unknown' }])
+out.followUnknownPolls = calls.filter(c => c[0] === 'prompt.receipt').length
+// Unknown and incomplete answers never end the run; the first answer the page recognizes does.
+out.followUnknownThenDone = await follow([{ status: 'mystery' }, { status: 'terminal' }, { status: 'terminal', outcome: '' },
+  { status: 'started' }, { status: 'terminal', outcome: 'completed' }])
+out.followReceiptFlags = reports().filter(r => r.state).map(r => [r.state, r.receipt === true, r.admission_id])
 reset({ receipts: [{ status: 'started' }], fail: { 'prompt.receipt': 'socket closed' } }); hang = false
 await __t.follow(ctx(), run({ id: 'lost', session_id: 's', admission_id: 'adm-1', profile: 'coding' }))
 out.followLost = reports().map(r => [r.state ?? null, r.detail])
@@ -705,7 +761,12 @@ def test_status_follows_the_gateway_receipt_to_each_end_state(page):
     assert [s for s, _ in page["followFailed"]] == ["running", "failed"] and "failed" in page["followFailed"][-1][1]
     assert [s for s, _ in page["followCancelled"]] == ["running", "cancelled"]
     assert [s for s, _ in page["followCancelRequested"]] == ["cancelled"]
-    assert [s for s, _ in page["followUnknown"]] == ["failed"]
+    # An answer the page does not recognize is not an outcome: noted once, the run stays open and polling goes on.
+    assert [s for s, _ in page["followUnknown"]] == [None] and "does not recognize" in page["followUnknown"][0][1]
+    assert page["followUnknownPolls"] == 3000
+    assert [s for s, _ in page["followUnknownThenDone"]] == [None, "running", "completed"]
+    # Only the terminal report carries the receipt mark, and every report carries the admission it is about.
+    assert page["followReceiptFlags"] == [["running", False, "adm-1"], ["completed", True, "adm-1"]]
     # Losing contact is not an outcome: no Failed (which would allow a duplicate Retry), one note, and polling goes on.
     assert all(s is None for s, _ in page["followLost"]) and len(page["followLost"]) == 1
     assert "Lost contact" in page["followLost"][0][1] and page["followLostReceipts"] == 3000

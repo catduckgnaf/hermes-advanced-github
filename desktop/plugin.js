@@ -223,17 +223,19 @@ async function startOn(ctx, route, profile, run, prompt, session) {
   return { session_id: sid, admission_id: sent.admission_id }
 }
 
-// Receipt of one admission to the run states the page shows.
+// Receipt of one admission to the run states the page shows. Only a receipt the page recognizes can say how a run
+// is going; anything else (an unknown status, a terminal receipt without an outcome) answers null and the run stays
+// open, because only the gateway's own word may end an admitted run (runs.py refuses any other end for one).
 function fromReceipt(rec, cancelRequested) {
   if (rec?.status === 'queued') return ['queued', 'Waiting its turn.']
   if (rec?.status === 'started') return ['running', 'Running.']
   if (rec?.status === 'terminal') {
     const o = String(rec.outcome || '')
     if (o === 'completed') return ['completed', 'Finished.']
-    if (o === 'cancelled' || o === 'interrupted' || (cancelRequested && o !== 'failed')) return ['cancelled', 'Cancelled.']
-    return ['failed', o ? `The run ended: ${o}.` : 'The run failed.']
+    if (o === 'cancelled' || o === 'interrupted' || (cancelRequested && o && o !== 'failed')) return ['cancelled', 'Cancelled.']
+    if (o) return ['failed', `The run ended: ${o}.`]
   }
-  return ['failed', 'The gateway lost track of the run.']
+  return null
 }
 
 // Losing contact with the gateway says nothing about how the run is going: the run stays open (no Failed, so no
@@ -241,6 +243,7 @@ function fromReceipt(rec, cancelRequested) {
 // written once per loss, so a long outage does not keep the record fresh and the six-hour silence rule can still
 // close a run the gateway is never heard from again.
 const LOST = 'Lost contact with the gateway; still checking how the run is going.'
+const UNREAD = 'The gateway gave an answer the page does not recognize; still checking how the run is going.'
 
 async function follow(ctx, run, release) {
   if (driving.has(run.id) || !run.admission_id || !run.session_id) {
@@ -249,10 +252,10 @@ async function follow(ctx, run, release) {
   }
   driving.add(run.id)
   let free = release
-  let shown = run.detail === LOST
-  const lost = async () => {
-    if (!shown) await report(ctx, run.id, { detail: LOST })
-    shown = true
+  let shown = run.detail === LOST || run.detail === UNREAD ? run.detail : null
+  const lost = async (why = LOST) => {
+    if (shown !== why) await report(ctx, run.id, { detail: why })
+    shown = why
   }
   try {
     const route = await routeFor(run.profile)
@@ -269,10 +272,20 @@ async function follow(ctx, run, release) {
         continue
       }
       misses = 0
-      shown = false
-      const [state, detail] = fromReceipt(rec, run.cancel_requested)
-      const now = await report(ctx, run.id, { state, detail })
-      if (state !== 'queued' && state !== 'running') return
+      const read = fromReceipt(rec, run.cancel_requested)
+      if (!read) {
+        await lost(UNREAD)
+        await wait(ctx, POLL_RUN_MS)
+        continue
+      }
+      shown = null
+      const [state, detail] = read
+      const over = state !== 'queued' && state !== 'running'
+      // The admission rides along, so the record knows the run is the gateway's even if the report that first
+      // carried it was lost.
+      const now = await report(ctx, run.id, { state, detail, profile: run.profile, session_id: run.session_id,
+        admission_id: run.admission_id, ...(over ? { receipt: true } : {}) })
+      if (over) return
       if (now?.run && now.run.state !== state) return
       await wait(ctx, POLL_RUN_MS)
     }

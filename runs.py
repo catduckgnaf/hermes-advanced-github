@@ -31,7 +31,7 @@ SECRET_RE = re.compile(r"(?i)(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]
                        r"authorization[=:\s]+(?:bearer\s+)?\S+|bearer\s+\S+|(?:token|password|secret)[=:\s]+\S+)")
 COLUMNS = ("id", "key", "attempt", "action", "repo", "number", "head", "account", "state", "detail", "profile",
            "session_id", "admission_id", "request_id", "submission_id", "cancel_requested", "created_at",
-           "updated_at")  # ``sending`` stays in the file and out of the page's view
+           "updated_at")  # ``sending`` and ``settled_by`` stay in the file and out of the page's view
 
 
 def runs_path() -> Path:
@@ -74,8 +74,11 @@ class Runs:
                    "profile TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', "
                    "admission_id TEXT NOT NULL DEFAULT '', request_id TEXT NOT NULL, submission_id TEXT NOT NULL, "
                    "cancel_requested INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL)")
-        if "sending" not in {r["name"] for r in db.execute("PRAGMA table_info(run)")}:
+        have = {r["name"] for r in db.execute("PRAGMA table_info(run)")}
+        if "sending" not in have:
             db.execute("ALTER TABLE run ADD COLUMN sending INTEGER NOT NULL DEFAULT 0")
+        if "settled_by" not in have:
+            db.execute("ALTER TABLE run ADD COLUMN settled_by TEXT NOT NULL DEFAULT ''")
         db.execute("CREATE INDEX IF NOT EXISTS run_key ON run(key, attempt)")
         return db
 
@@ -104,22 +107,27 @@ class Runs:
                         self._settle(db, last["id"], "failed", "It never reached the gateway." if unsent
                                      else "No answer from the run for hours; closed.", now)
                         last = db.execute("SELECT * FROM run WHERE id=?", (last["id"],)).fetchone()
+                    # COMMIT, not ROLLBACK: a close made just above (unsent or silent) must stick even when this
+                    # call starts nothing.
                     if last and last["state"] in ACTIVE:
-                        db.execute("ROLLBACK")
+                        db.execute("COMMIT")
                         return "active", dict(last)
                     if last and last["state"] == "completed":
-                        db.execute("ROLLBACK")
+                        db.execute("COMMIT")
                         return "done", dict(last)
                     if last and not retry:
-                        db.execute("ROLLBACK")
+                        db.execute("COMMIT")
                         return "retry", dict(last)
                     attempt = (last["attempt"] if last else 0) + 1
                     rid = f"r{_hex(key)[:12]}-{attempt}"
-                    # The last attempt was claimed for sending but no admission was ever recorded (the gateway's
-                    # answer was lost, or the window closed mid-send): the gateway may hold it. The retry keeps that
-                    # attempt's request and submission ids, so the gateway's durable admission answers it with the
-                    # prompt it already took, if it took one, instead of admitting a second.
-                    carry = bool(last and last["sending"] and not last["admission_id"])
+                    # The one rule that keeps a retry from doing the work twice: the last attempt may be in the
+                    # gateway (it was claimed for sending) and the gateway itself never said how it ended (any end
+                    # the page or this file decided: a lost submit answer, a closed window, hours of silence). The
+                    # retry then keeps that attempt's request and submission ids, so the gateway's durable admission
+                    # answers it with the prompt it already holds, if it holds one, instead of admitting a second.
+                    # Only an end the gateway's receipt reported, or one decided before anything was sent, gets
+                    # fresh ids.
+                    carry = bool(last and last["sending"] and last["settled_by"] != "gateway")
                     request_id = last["request_id"] if carry else _hex(rid, "request")[:32]
                     submission_id = last["submission_id"] if carry else _hex(rid, "submission")[:32]
                     db.execute("INSERT INTO run(id, key, attempt, action, repo, number, head, account, state, detail, "
@@ -143,7 +151,8 @@ class Runs:
 
     @staticmethod
     def _settle(db: sqlite3.Connection, rid: str, state: str, detail: str, now: float) -> None:
-        db.execute("UPDATE run SET state=?, detail=?, updated_at=? WHERE id=?", (state, clean_detail(detail), now, rid))
+        db.execute("UPDATE run SET state=?, detail=?, settled_by='here', updated_at=? WHERE id=?",
+                   (state, clean_detail(detail), now, rid))
 
     def get(self, rid: Any) -> Optional[dict]:
         try:
@@ -154,13 +163,19 @@ class Runs:
             return None
 
     def report(self, rid: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,
-               admission_id: Any = None, sending: bool = False, now: Optional[float] = None) -> Optional[dict]:
+               admission_id: Any = None, sending: bool = False, receipt: bool = False,
+               now: Optional[float] = None) -> Optional[dict]:
         """Record how a run is going and answer the record as it now stands (``None`` for an unknown run or a file
         that cannot be used). A finished run never changes again, so two windows reporting the same run cannot
         disagree: the first terminal answer wins. ``queued`` never follows ``running``. Ids are checked; a reason
         is stripped of anything that looks like a credential. ``sending`` is the page claiming the run right before
         it submits the prompt: from then on a cancel only asks (``cancel_requested``) and the run stays open until
-        the gateway's receipt says how it ended; a run already cancelled answers as cancelled and is not claimed."""
+        the gateway's receipt says how it ended; a run already cancelled answers as cancelled and is not claimed.
+
+        Who may end a run: once the gateway has admitted it, only the gateway's own receipt (``receipt``) can, so a
+        lost connection, an unrecognized answer or a refused cancel can never show a run as over while it may still
+        be working; such a report keeps its reason and the run stays open. Before admission the page may end it
+        (nothing was sent, or the send went unconfirmed, which ``start`` then retries under the same ids)."""
         now = time.time() if now is None else now
         try:
             with closing(self._open()) as db:
@@ -176,9 +191,16 @@ class Runs:
                     sets, args = [], []
                     if sending is True:
                         sets.append("sending=1")
+                    admitted = bool(row["admission_id"]) or (isinstance(admission_id, str) and ADMISSION_RE.match(admission_id))
+                    ending = state in TERMINAL
+                    if ending and admitted and receipt is not True:
+                        state = None                       # not the gateway's word: the run stays open
                     if state in STATES and not (state == "queued" and row["state"] == "running"):
                         sets.append("state=?")
                         args.append(state)
+                        if state in TERMINAL:
+                            sets.append("settled_by=?")
+                            args.append("gateway" if receipt is True and admitted else "page")
                     if detail is not None:
                         sets.append("detail=?")
                         args.append(clean_detail(detail))
