@@ -294,11 +294,13 @@ async function follow(ctx, run, release) {
       const [state, detail] = read
       const over = state !== 'queued' && state !== 'running'
       // The admission rides along, so the record knows the run is the gateway's even if the report that first
-      // carried it was lost.
+      // carried it was lost. An end is only the page's word: the backend ends the run when Hermes' own store shows
+      // it ended (ledger.py), so until the record says so the page keeps asking.
       const now = await report(ctx, run.id, { state, detail, profile: run.profile, session_id: run.session_id,
-        admission_id: run.admission_id, ...(over ? { receipt: true } : {}) })
-      if (over) return
-      if (now?.run && now.run.state !== state) return
+        admission_id: run.admission_id })
+      const open = now?.run && (now.run.state === 'queued' || now.run.state === 'running')
+      if (!open) return
+      if (!over && now.run.state !== state) return
       await wait(ctx, POLL_RUN_MS)
     }
   } catch {

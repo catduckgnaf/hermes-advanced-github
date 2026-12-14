@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any, Optional
 
-from . import auto, core, runs as runbook
+from . import auto, core, ledger, runs as runbook
 
 log = logging.getLogger("advanced-github")
 
@@ -293,12 +293,23 @@ def run_start(action: Any, repo: Any, number: Any, account: Optional[str] = None
 
 def run_report(run_id: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,
                admission_id: Any = None, sending: Any = False, runs: Optional[runbook.Runs] = None,
-               receipt: Any = False) -> dict:
-    """The page says how a run is going. Only a known run can change, a finished one never does."""
+               read=None) -> dict:
+    """The page says how a run is going. Only a known run can change, a finished one never does. An admitted run
+    ends only when Hermes' own store shows its admission ended (``ledger.verified_end``), and then as the store
+    says, whatever the page reported; until then the page's report is kept as the reason and the run stays open."""
     if not isinstance(run_id, str) or not run_id:
         return {"ok": False, "message": "Not a run."}
-    row = _runs(runs).report(run_id, state, detail, profile, session_id, admission_id, sending=sending is True,
-                             receipt=receipt is True)
+    book = _runs(runs)
+    verified = None
+    if state in runbook.TERMINAL:
+        current = book.get(run_id)
+        if current and current["state"] not in runbook.TERMINAL:
+            verified = ledger.verified_end(current, profile, session_id, admission_id,
+                                           **({"read": read} if read is not None else {}))
+    if verified:
+        state, detail = verified
+    row = book.report(run_id, state, detail, profile, session_id, admission_id, sending=sending is True,
+                      receipt=verified is not None)
     if not row:
         return {"ok": False, "message": "Unknown run."}
     broadcast()

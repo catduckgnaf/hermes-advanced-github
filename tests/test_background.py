@@ -15,6 +15,7 @@ import pytest
 core = sys.modules["advanced_github"].core
 service = sys.modules["advanced_github"].service
 runbook = sys.modules["advanced_github"].runs
+ledger = sys.modules["advanced_github"].ledger
 ROOT = Path(__file__).resolve().parents[1]
 SRC = (ROOT / "desktop" / "plugin.js").read_text()
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
@@ -178,6 +179,65 @@ def test_a_retry_reuses_the_gateway_identity_exactly_when_the_gateway_may_hold_t
     # Same ids: the gateway's durable admission answers with the prompt it already holds, so nothing runs twice.
     # Fresh ids only once nothing was sent or the gateway itself said the run is over.
     assert same is ENDINGS[how]
+
+
+def _admitted(tmp_path, number=80):
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("work", "o/r", number, A, now=0)
+    runs.report(run["id"], detail="Sending.", sending=True, now=1)
+    runs.report(run["id"], "running", "Sent.", "coding", "s1", "adm1", now=2)
+    return runs, runs.get(run["id"])
+
+
+def _store(run, **over):
+    row = {"status": "terminal", "outcome": "completed", "target_session_id": "s1", "request_id": run["submission_id"], **over}
+    return lambda profile, admission: row if (profile, admission) == ("coding", "adm1") else None
+
+
+@pytest.mark.parametrize("why, over", [
+    ("still running", {"status": "started"}), ("unknown to Hermes", None), ("another session's admission", {"target_session_id": "s2"}),
+    ("another request's admission", {"request_id": "x" * 32}), ("store unreadable", "raise"),
+])
+def test_a_report_cannot_end_an_admitted_run_unless_hermes_store_shows_it_ended(tmp_path, why, over):
+    # Whoever sends the report (the page, or anything else holding the dashboard token), an admitted run ends only
+    # when Hermes' own store shows its admission ended, for this run's session and submission id.
+    runs, run = _admitted(tmp_path)
+    if over == "raise":
+        def read(*_):
+            raise OSError("locked")
+    elif over is None:
+        read = lambda *_: None
+    else:
+        read = _store(run, **over)
+    for state in runbook.TERMINAL:
+        got = service.run_report(run["id"], state, "Says the caller.", "coding", "s1", "adm1", runs=runs, read=read)["run"]
+        assert got["state"] == "running" and got["detail"] == "Says the caller."
+
+
+@pytest.mark.parametrize("outcome, asked, shown", [
+    ("completed", False, "completed"), ("failed", False, "failed"), ("cancelled", False, "cancelled"),
+    ("interrupted", False, "failed"), ("interrupted", True, "cancelled"), ("failed", True, "failed"), ("rejected", False, "failed"),
+])
+def test_an_admitted_run_ends_as_hermes_store_says_not_as_the_report_says(tmp_path, outcome, asked, shown):
+    runs, run = _admitted(tmp_path)
+    if asked:
+        runs.cancel(run["id"], now=3)
+    got = service.run_report(run["id"], "completed", "Says the caller.", runs=runs, read=_store(run, outcome=outcome))["run"]
+    assert got["state"] == shown
+    # Ended by Hermes' record, so a Retry gets fresh ids (the gateway holds nothing of this attempt any more).
+    assert runs.get(run["id"])["settled_by"] == "gateway"
+
+
+def test_the_report_route_takes_no_word_on_who_ended_a_run():
+    api = (ROOT / "dashboard" / "plugin_api.py").read_text()
+    body = api[api.index("class RunReport"):api.index("\n\n\n", api.index("class RunReport"))]
+    route = api[api.index("def run_report"):api.index("\n\n\n", api.index("def run_report"))]
+    assert "receipt" not in body and "receipt" not in route
+
+
+def test_the_store_reader_answers_nothing_outside_hermes_or_for_a_missing_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "nohome"))
+    assert ledger.read_admission("nobody-here", "adm1") is None
 
 
 @pytest.mark.parametrize("state", runbook.TERMINAL)
@@ -377,7 +437,11 @@ def test_report_cancel_and_active_through_the_service(env):
     assert [r["id"] for r in service.run_active(runs)["runs"]] == [run["id"]]
     assert service.run_cancel(run["id"], runs=runs)["run"]["cancel_requested"] is True
     assert service.run_report(run["id"], "cancelled", "Cancelled.", runs=runs)["run"]["state"] == "running"   # not the gateway's word
-    assert service.run_report(run["id"], "cancelled", "Cancelled.", runs=runs, receipt=True)["run"]["state"] == "cancelled"
+    # Hermes' store shows the admission ended: the run ends, as the store says (a cancel was asked, so Cancelled).
+    store = lambda p, a: {"status": "terminal", "outcome": "interrupted", "target_session_id": "sess-1",
+                          "request_id": run["submission_id"]} if (p, a) == ("coding", "adm-1") else None
+    done = service.run_report(run["id"], "completed", "Says the page.", runs=runs, read=store)["run"]
+    assert done["state"] == "cancelled" and done["detail"] == "Cancelled."
     assert service.run_active(runs)["runs"] == []
     for bad in (None, "", 5):
         assert not service.run_report(bad)["ok"] and not service.run_cancel(bad)["ok"]
@@ -477,6 +541,7 @@ const ctx = () => ({ setTimeout: fn => { if (!hang) fn(); return 0 }, rest: asyn
       if (opts.body.state === 'running') asked = true
       else state = 'cancelled'
     }
+    if (scripted.holdOpen > 0 && ['completed', 'failed', 'cancelled'].includes(state)) { scripted.holdOpen--; state = 'running' }
     return { ok: true, run: { id: opts.body.run, state, cancel_requested: asked } }
   }
   if (path === '/run-cancel') return { ok: true, run: scripted.cancelled }
@@ -572,7 +637,11 @@ out.followUnknownPolls = calls.filter(c => c[0] === 'prompt.receipt').length
 // Unknown and incomplete answers never end the run; the first answer the page recognizes does.
 out.followUnknownThenDone = await follow([{ status: 'mystery' }, { status: 'terminal' }, { status: 'terminal', outcome: '' },
   { status: 'started' }, { status: 'terminal', outcome: 'completed' }])
-out.followReceiptFlags = reports().filter(r => r.state).map(r => [r.state, r.receipt === true, r.admission_id])
+out.followReceiptFlags = reports().filter(r => r.state).map(r => [r.state, 'receipt' in r, r.admission_id])
+// The backend has not confirmed the end yet (Hermes' store does not show it): the page asks again until it does.
+reset({ receipts: [{ status: 'terminal', outcome: 'completed' }], holdOpen: 2 }); hang = false
+await __t.follow(ctx(), run({ id: 'held', session_id: 's', admission_id: 'adm-1', profile: 'coding' })); await settle(); hang = true
+out.followHeld = { reports: reports().map(r => r.state), polls: calls.filter(c => c[0] === 'prompt.receipt').length }
 reset({ receipts: [{ status: 'started' }], fail: { 'prompt.receipt': 'socket closed' } }); hang = false
 await __t.follow(ctx(), run({ id: 'lost', session_id: 's', admission_id: 'adm-1', profile: 'coding' }))
 out.followLost = reports().map(r => [r.state ?? null, r.detail])
@@ -779,7 +848,10 @@ def test_status_follows_the_gateway_receipt_to_each_end_state(page):
     assert page["followUnknownPolls"] == 3000
     assert [s for s, _ in page["followUnknownThenDone"]] == [None, "running", "completed"]
     # Only the terminal report carries the receipt mark, and every report carries the admission it is about.
-    assert page["followReceiptFlags"] == [["running", False, "adm-1"], ["completed", True, "adm-1"]]
+    # The page claims nothing about who ended a run: every report carries the admission, none a receipt mark.
+    assert page["followReceiptFlags"] == [["running", False, "adm-1"], ["completed", False, "adm-1"]]
+    # Until the backend's record shows the end (Hermes' store confirmed it), the page keeps asking.
+    assert page["followHeld"] == {"reports": ["completed"] * 3, "polls": 3}
     # Losing contact is not an outcome: no Failed (which would allow a duplicate Retry), one note, and polling goes on.
     assert all(s is None for s, _ in page["followLost"]) and len(page["followLost"]) == 1
     assert "Lost contact" in page["followLost"][0][1] and page["followLostReceipts"] == 3000
