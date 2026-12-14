@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Review, Work on comments and Merge** on open pull requests (see the README). Review defaults to the dedicated review account and can use this profile's own login; it asks the `review_profile` agent and never holds or sends a credential. Work on comments goes to the Hermes session that opened the pull request (recorded by a `post_tool_call` hook on a successful `gh pr create`) and falls back to `fallback_profile` (default `coding`) when none is recorded. Merge is user invoked only, re-checks live that the exact head has green CI, approval, no unresolved threads and a clean merge state, asks for confirmation, and uses GitHub's normal merge endpoint pinned to that head (no admin or auto-merge). New settings: `review_account`, `review_profile`, `fallback_profile`, `merge_method`. New file: `origins.db` under the root home.
 - The first tick for a mirror always polls; the 30-second limit used to count from boot, so a host up for less than 30 s skipped it.
 
 ## 0.1.2

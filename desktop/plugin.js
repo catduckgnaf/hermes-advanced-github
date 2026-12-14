@@ -2,7 +2,7 @@
 // Data and actions go through this plugin's backend (dashboard/plugin_api.py at /api/plugins/advanced-github/),
 // which polls GitHub and writes read, done and unsubscribe back to it. Links open in the default browser.
 import {
-  atom, Badge, Button, EmptyState, ErrorState, GlyphSpinner, host, ListRow, PALETTE_AREA, pluginSettingsHref,
+  atom, Badge, Button, ConfirmDialog, EmptyState, ErrorState, GlyphSpinner, host, ListRow, PALETTE_AREA, pluginSettingsHref,
   queryClient, relativeTime, ROUTES_AREA, SegmentedControl, SIDEBAR_NAV_AREA, useMutation, useQuery, useValue
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
@@ -59,6 +59,7 @@ const CSS = `
 .agh-num{width:110px}
 .agh-save{display:flex;gap:8px;align-items:center}
 .agh-ok{font-size:12px;color:var(--ui-text-tertiary)}
+.agh-gates{list-style:none;margin:8px 0 0;padding:0;font-size:12px;color:var(--ui-text-secondary);display:flex;flex-direction:column;gap:2px}
 `
 
 const $popups = atom('important')
@@ -86,7 +87,7 @@ function PrBadges({ pr }) {
   ]
 }
 
-function Thread({ ctx, t, act, busy }) {
+function Thread({ ctx, t, act, busy, review }) {
   const send = action => act({ thread: t.id, action })
   const go = () => {
     open(ctx, t.url)
@@ -111,11 +112,134 @@ function Thread({ ctx, t, act, busy }) {
         onClick: () => send('done'), children: 'Done' }),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
         onClick: () => send('mute'), children: 'Unsubscribe' })
-    ] })
+    ] }),
+    t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review,
+      pr: { repo: t.pr.repo, number: t.pr.number, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos } })
   ] })
 }
 
-function PullRequest({ ctx, pr }) {
+// Review and agent work for an open pull request. The backend only plans (which account, which session or
+// profile, what to say); this sends the prompt through the composer, as if typed, so nothing reaches GitHub
+// except through the agent that receives it.
+const wait = (ctx, ms) => new Promise(resolve => { ctx.setTimeout(resolve, ms) })
+
+async function submitTo(ctx, address, prompt) {
+  for (let i = 0; i < 6; i++) {
+    if (host.composer.submit(address, prompt)) return true
+    await wait(ctx, 350 * (i + 1))
+  }
+  return false
+}
+
+async function freshChat(ctx, profile, prompt) {
+  host.newChat(profile)
+  await wait(ctx, 300)
+  if (await submitTo(ctx, 'new', prompt)) return true
+  // Could not send: leave the text in the draft for the user to send.
+  return (await host.composer.setDraft('new', prompt)) ? 'draft' : false
+}
+
+// Where a plan goes: the recorded session when there is one, else (or when it can no longer be opened) the
+// fallback profile in a fresh chat.
+async function dispatch(ctx, plan) {
+  const { target, prompt } = plan
+  if (target.type === 'session') {
+    try {
+      await host.openSession(target.session_id, { profile: target.profile })
+      if (await submitTo(ctx, target.session_id, prompt)) return { ok: true, where: 'session' }
+    } catch { /* the session is gone: use the fallback */ }
+    const out = await freshChat(ctx, plan.fallback.profile, prompt)
+    return { ok: !!out, where: 'fallback', draft: out === 'draft' }
+  }
+  const out = await freshChat(ctx, target.profile, prompt)
+  return { ok: !!out, where: 'profile', draft: out === 'draft' }
+}
+
+async function runPlan(ctx, path, body) {
+  let plan
+  try {
+    plan = await ctx.rest(path, { method: 'POST', body })
+  } catch (err) {
+    host.notifyError(err, 'Could not prepare that')
+    return false
+  }
+  if (!plan || !plan.ok) {
+    host.notify({ kind: 'info', message: plan?.message || 'Nothing was sent.' })
+    return false
+  }
+  const res = await dispatch(ctx, plan)
+  host.notify({ kind: res.ok ? 'info' : 'error',
+    message: !res.ok ? 'Could not open a chat to send that.'
+      : res.draft ? 'The text is in the composer: press Enter to send it.'
+      : res.where === 'fallback' ? `That session could not be opened; sent to ${plan.fallback.profile}.` : plan.message })
+  return res.ok
+}
+
+function PrActions({ ctx, pr, review }) {
+  const accounts = review?.accounts || []
+  const [choosing, setChoosing] = useState(false)
+  const [account, setAccount] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [merge, setMerge] = useState(null)
+  const chosen = account || review?.default || ''
+  const base = { repo: pr.repo, number: pr.number }
+  const run = async (path, body, after) => {
+    setBusy(true)
+    try {
+      if (await runPlan(ctx, path, body)) after?.()
+    } finally {
+      setBusy(false)
+    }
+  }
+  // Merge: read the live gates first; the dialog opens only when they all hold, and the merge call carries the
+  // exact head that was checked plus the confirmation.
+  const startMerge = async () => {
+    setBusy(true)
+    try {
+      const check = await ctx.rest('/merge-check', { method: 'POST', body: base })
+      if (!check?.ok || !check.can_merge) {
+        host.notify({ kind: 'info', message: check?.message || 'Not ready to merge.' })
+      } else {
+        setMerge(check)
+      }
+    } catch (err) {
+      host.notifyError(err, 'Could not check that pull request')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const confirmMerge = async () => {
+    const res = await ctx.rest('/merge', { method: 'POST', body: { ...base, head: merge.head, confirmed: true } })
+    if (!res?.ok) throw new Error(res?.message || 'GitHub did not merge it.')
+    host.notify({ kind: 'info', message: `${pr.repo}#${pr.number} merged.` })
+    queryClient.invalidateQueries({ queryKey: KEY })
+  }
+  return jsxs('div', { className: 'agh-actions', children: [
+    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !accounts.length, 'aria-expanded': choosing,
+      title: 'Review this pull request as the review account or as your own login',
+      onClick: () => setChoosing(v => !v), children: 'Review' }),
+    pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
+      title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings',
+      onClick: () => run('/agent-plan', base), children: 'Work on comments' }),
+    (pr.mine || pr.in_my_repos) && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
+      title: 'Merge it, only when CI is green on its current head, it is approved and nothing is unresolved',
+      onClick: startMerge, children: 'Merge' }),
+    choosing && jsx(SegmentedControl, { value: chosen, onChange: setAccount,
+      options: accounts.map(a => ({ id: a.id, label: a.label })) }),
+    choosing && jsx(Button, { size: 'sm', disabled: busy || !chosen,
+      title: `Ask for one review as ${chosen}. Nothing is posted until the agent does it.`,
+      onClick: () => run('/review-plan', { ...base, account: chosen }, () => setChoosing(false)),
+      children: `Send review as ${chosen}` }),
+    merge && jsx(ConfirmDialog, { open: true, destructive: true, onClose: () => setMerge(null), onConfirm: confirmMerge,
+      title: `Merge ${pr.repo}#${pr.number}?`, confirmLabel: `Merge (${merge.method})`, busyLabel: 'Merging',
+      description: `${merge.title} into ${merge.base || 'the base branch'}, at ${merge.head.slice(0, 8)}. ` +
+        'This cannot be undone from here. GitHub refuses it if anything changed since this check.',
+      children: jsx('ul', { className: 'agh-gates', children: merge.gates.map(g =>
+        jsx('li', { key: g.id, children: `✓ ${g.label}` })) }) })
+  ] })
+}
+
+function PullRequest({ ctx, pr, review }) {
   const go = () => open(ctx, pr.url)
   return jsxs('article', { className: 'agh-row', 'data-unread': true, children: [
     jsxs('div', { className: 'agh-main', role: 'link', tabIndex: 0, title: pr.url, onClick: go,
@@ -126,7 +250,8 @@ function PullRequest({ ctx, pr }) {
           jsx('span', { children: [`${pr.repo}#${pr.number}`, pr.author ? `by ${pr.author}` : '', ago(pr.updated_at)]
             .filter(Boolean).join(' · ') })
         ] })
-      ] })
+      ] }),
+    pr.state === 'open' && jsx(PrActions, { ctx, review, pr: { repo: pr.repo, number: pr.number, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
   ] })
 }
 
@@ -157,7 +282,7 @@ function Inbox({ ctx, data, category, setCategory, view }) {
       description: category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
-      jsx(Thread, { ctx, t, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
+      jsx(Thread, { ctx, t, review: data?.review, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
   }
   return [jsx('div', { children: bar }, 'bar'), jsx('div', { children: body }, 'body')]
 }
@@ -173,7 +298,7 @@ function PullRequests({ ctx, data }) {
   }
   return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
     jsx('div', { className: 'agh-group', children: `${title} · ${rows.length}` }, `${title}-h`),
-    ...rows.map(pr => jsx(PullRequest, { ctx, pr }, `${title}-${pr.key}`))
+    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review }, `${title}-${pr.key}`))
   ]) })
 }
 

@@ -80,3 +80,41 @@ def get_settings() -> dict:
 @router.post("/refresh")
 def refresh() -> dict:
     return _service().refresh(force=True)
+
+
+class PrRef(BaseModel):
+    repo: str = Field(min_length=3, max_length=140)
+    number: int = Field(ge=1, le=10_000_000)
+    account: Optional[str] = Field(default=None, max_length=40)
+
+
+# These two only plan: they return the prompt and where to send it. The page sends it; nothing is posted to GitHub
+# here and no credential passes through.
+
+@router.post("/review-plan")
+def review_plan(body: PrRef) -> dict:
+    return _service().review_plan(body.repo, body.number, body.account)
+
+
+@router.post("/agent-plan")
+def agent_plan(body: PrRef) -> dict:
+    return _service().agent_plan(body.repo, body.number)
+
+
+class MergeReq(BaseModel):
+    repo: str = Field(min_length=3, max_length=140)
+    number: int = Field(ge=1, le=10_000_000)
+    head: str = Field(min_length=40, max_length=40)
+    confirmed: bool = False
+
+
+# Merge is user invoked only: /merge-check reads, /merge needs the confirmed flag the page sets from its dialog.
+
+@router.post("/merge-check")
+def merge_check(body: PrRef) -> dict:
+    return _service().merge_check(body.repo, body.number)
+
+
+@router.post("/merge")
+def merge(body: MergeReq) -> dict:
+    return _service().merge_pr(body.repo, body.number, body.head, body.confirmed)

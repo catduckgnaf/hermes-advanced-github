@@ -1,0 +1,521 @@
+"""Review account choice, safe dispatch planning, and routing agent work to the session that opened a pull request."""
+import importlib.util
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+core = sys.modules["advanced_github"].core
+service = sys.modules["advanced_github"].service
+ROOT = Path(__file__).resolve().parents[1]
+
+# The same fake GitHub the mirror tests use (tests are loaded by path, so a sibling is not importable by name).
+_spec = importlib.util.spec_from_file_location("advanced_github_fakes", Path(__file__).with_name("test_github.py"))
+_fakes = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_fakes)
+FakeGitHub, pr_node = _fakes.FakeGitHub, _fakes.pr_node
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
+    fake = FakeGitHub()
+    clock = {"now": 1_800_000_000.0}
+    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: clock["now"], conf=dict(core.DEFAULTS))
+    book = core.Origins(tmp_path / "origins.db")
+    fake.mine = [pr_node("catduck/app", 7, "Mine", author="catduck", ci="SUCCESS")]
+    fake.owned = [pr_node("catduck/app", 9, "Theirs", author="someone")]
+    fake.review = [pr_node("up/stream", 3, "Asked of me", author="other")]
+    m.poll()
+    yield m, book, clock
+    m.close()
+
+
+# --------------------------------------------------------------------------- account selector and default
+
+def test_review_account_defaults_to_the_dedicated_account_and_offers_the_current_login(env):
+    m, _, _ = env
+    info = service._accounts(m)
+    assert info["default"] == "duckcatgnaf"
+    assert [(a["id"], a["kind"]) for a in info["accounts"]] == [("duckcatgnaf", "review"), ("catduck", "current")]
+
+
+def test_review_without_an_account_uses_the_default(env):
+    m, book, _ = env
+    plan = service.review_plan("catduck/app", 7, mirror=m, origins=book)
+    assert plan["ok"] and plan["account"] == "duckcatgnaf"
+    assert "duckcatgnaf" in plan["prompt"] and "on-demand review procedure" in plan["prompt"]
+
+
+def test_review_as_the_current_account_is_allowed_and_says_so(env):
+    m, book, _ = env
+    plan = service.review_plan("up/stream", 3, account="CatDuck", mirror=m, origins=book)
+    assert plan["ok"] and plan["account"] == "catduck"
+    assert "check that it is catduck" in plan["prompt"]
+
+
+def test_review_refuses_an_account_that_is_not_offered(env):
+    m, book, _ = env
+    out = service.review_plan("catduck/app", 7, account="somebody-else", mirror=m, origins=book)
+    assert not out["ok"] and "duckcatgnaf" in out["message"] and "catduck" in out["message"]
+
+
+def test_the_review_account_cannot_review_its_own_pull_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
+    fake = FakeGitHub()
+    fake.mine = [pr_node("o/r", 1, "By the bot", author="duckcatgnaf")]
+    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: 1_800_000_000.0, conf=dict(core.DEFAULTS))
+    m.poll()
+    out = service.review_plan("o/r", 1, mirror=m, origins=core.Origins(tmp_path / "o.db"))
+    assert not out["ok"] and "cannot review it" in out["message"]
+    m.close()
+
+
+def test_review_account_setting_is_validated(env):
+    m, _, _ = env
+    m.conf = {**core.DEFAULTS, "review_account": "not a login!"}
+    assert core.review_account(m.conf) == "duckcatgnaf"
+    m.conf = {**core.DEFAULTS, "review_account": "other-bot"}
+    assert service._accounts(m)["default"] == "other-bot"
+
+
+# --------------------------------------------------------------------------- safe dispatch
+
+def test_planning_a_review_never_calls_github_and_never_carries_a_token(env):
+    m, book, _ = env
+    before = len(m.fetch.calls)
+    plan = service.review_plan("catduck/app", 7, mirror=m, origins=book)
+    assert len(m.fetch.calls) == before  # planning posts nothing and reads nothing
+    assert "t0ken" not in json.dumps(plan)
+    assert plan["target"] == {"type": "profile", "profile": "coding"}
+    for forbidden in ("approve", "merge", "request changes", "Never print, copy or write a token"):
+        assert forbidden in plan["prompt"]
+    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message"}
+
+
+def test_review_only_for_a_pull_request_the_page_lists(env):
+    m, book, _ = env
+    for repo, number in (("nobody/unknown", 1), ("catduck/app", 999), ("../x", 1), ("catduck/app", "abc"), (None, 1), ("catduck/app", 0)):
+        assert not service.review_plan(repo, number, mirror=m, origins=book)["ok"]
+
+
+def test_review_refuses_a_closed_pull_request(env):
+    m, book, _ = env
+    m.db.execute("UPDATE pr SET state='merged' WHERE key='catduck/app#7'")
+    out = service.review_plan("catduck/app", 7, mirror=m, origins=book)
+    assert not out["ok"] and "not open" in out["message"]
+
+
+def test_a_double_click_is_refused_then_allowed_after_the_window(env):
+    m, book, clock = env
+    book_now = lambda: clock["now"]  # noqa: E731
+    assert book.claim("review:x", now=book_now())
+    assert not book.claim("review:x", now=book_now() + 5)
+    assert book.claim("review:x", now=book_now() + core.DISPATCH_WINDOW + 1)
+    assert book.claim("review:y", now=book_now())  # a different request is independent
+    first = service.review_plan("catduck/app", 7, mirror=m, origins=book)
+    again = service.review_plan("catduck/app", 7, mirror=m, origins=book)
+    assert first["ok"] and not again["ok"] and "a moment ago" in again["message"]
+    other_account = service.review_plan("catduck/app", 7, account="catduck", mirror=m, origins=book)
+    assert other_account["ok"]
+
+
+def test_profile_settings_fall_back_when_invalid(env):
+    m, book, _ = env
+    m.conf = {**core.DEFAULTS, "review_profile": "../../etc", "fallback_profile": ""}
+    assert core.profile_setting(m.conf, "review_profile") == "coding"
+    assert core.profile_setting(m.conf, "fallback_profile") == "coding"
+    assert service.review_plan("catduck/app", 7, mirror=m, origins=book)["target"]["profile"] == "coding"
+
+
+# --------------------------------------------------------------------------- recording the originating session
+
+def gh_create(url="https://github.com/catduck/app/pull/7"):
+    return {"tool_name": "terminal", "args": {"command": "gh pr create --draft --body-file /tmp/pr.md"},
+            "result": json.dumps({"output": url + "\n", "exit_code": 0})}
+
+
+def test_record_origin_from_a_successful_gh_pr_create(tmp_path):
+    book = core.Origins(tmp_path / "o.db")
+    assert service.record_origin(**gh_create(), session_id="sess-1", conversation_id="conv-1", profile="coding", origins=book)
+    assert book.lookup("catduck/app", 7) == {"session_id": "sess-1", "conversation_id": "conv-1", "profile": "coding"}
+
+
+def test_first_session_keeps_the_pull_request(tmp_path):
+    book = core.Origins(tmp_path / "o.db")
+    assert service.record_origin(**gh_create(), session_id="first", profile="coding", origins=book)
+    assert not service.record_origin(**gh_create(), session_id="second", profile="work", origins=book)
+    assert book.lookup("catduck/app", 7)["session_id"] == "first"
+
+
+@pytest.mark.parametrize("call", [
+    {"tool_name": "terminal", "args": {"command": "gh pr view 7"}, "result": "https://github.com/catduck/app/pull/7"},
+    {"tool_name": "terminal", "args": {"command": "echo gh pr create"}, "result": "https://github.com/catduck/app/pull/7"},
+    {"tool_name": "terminal", "args": {"command": "gh pr create"}, "result": "a pull request for branch x already exists:\nhttps://github.com/catduck/app/pull/7"},
+    {"tool_name": "terminal", "args": {"command": "gh pr create"}, "result": "failed", "error_type": "ToolError"},
+    {"tool_name": "terminal", "args": {"command": "gh pr create"}, "result": "https://github.com/a/b/pull/1 https://github.com/c/d/pull/2"},
+    {"tool_name": "terminal", "args": {"command": "gh pr create"}, "result": "no url printed"},
+    {"tool_name": "read_file", "args": {"path": "/x"}, "result": "https://github.com/catduck/app/pull/7"},
+    {"tool_name": "terminal", "args": None, "result": None},
+])
+def test_only_a_real_creation_is_recorded(tmp_path, call):
+    book = core.Origins(tmp_path / "o.db")
+    assert not service.record_origin(**call, session_id="s", profile="coding", origins=book)
+    assert book.lookup("catduck/app", 7) is None
+
+
+def test_record_origin_rejects_unsafe_ids_and_never_raises(tmp_path):
+    book = core.Origins(tmp_path / "o.db")
+    assert not service.record_origin(**gh_create(), session_id="../../x", profile="coding", origins=book)
+    assert not service.record_origin(**gh_create(), session_id="ok", profile="Bad Profile", origins=book)
+    assert not service.record_origin(**gh_create(), session_id=None, profile="coding", origins=book)
+    assert not service.record_origin(tool_name=object(), args=object(), result=object(), session_id="s", origins=book)
+
+
+def test_record_origin_without_a_usable_file_does_not_raise(tmp_path):
+    blocked = tmp_path / "file"
+    blocked.write_text("a file where the folder should be")
+    book = core.Origins(blocked / "o.db")
+    assert service.record_origin(**gh_create(), session_id="s", profile="coding", origins=book) is False
+    assert book.lookup("catduck/app", 7) is None
+    assert book.claim("anything") is True  # a broken file never blocks a request, it only drops the double-click guard
+
+
+def test_stored_origin_holds_only_ids_and_a_profile(tmp_path):
+    book = core.Origins(tmp_path / "o.db")
+    service.record_origin(**gh_create(), session_id="sess-1", conversation_id="conv-1", profile="coding", origins=book)
+    db = sqlite3.connect(book.path)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(origin)")]
+    values = " ".join(str(v) for row in db.execute("SELECT * FROM origin") for v in row)
+    db.close()
+    assert cols == ["key", "session_id", "conversation_id", "profile", "created_at"]
+    assert "gh pr create" not in values and "body-file" not in values
+
+
+def test_origins_are_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "ORIGIN_KEEP", 3)
+    book = core.Origins(tmp_path / "o.db")
+    for n in range(1, 7):
+        assert book.record("o/r", n, f"s{n}", "", "coding", now=float(n))
+    assert [book.lookup("o/r", n) is not None for n in range(1, 7)] == [False, False, False, True, True, True]
+
+
+# --------------------------------------------------------------------------- routing agent work
+
+def test_agent_work_goes_to_the_session_that_opened_the_pull_request(env):
+    m, book, _ = env
+    book.record("catduck/app", 7, "sess-abc", "conv-1", "work")
+    plan = service.agent_plan("catduck/app", 7, mirror=m, origins=book)
+    assert plan["ok"] and plan["route"] == "origin"
+    assert plan["target"] == {"type": "session", "session_id": "sess-abc", "profile": "work"}
+    assert plan["fallback"] == {"type": "profile", "profile": "coding"}  # for when the session cannot be opened
+    assert "catduck/app#7" in plan["prompt"] and "never rebase or force push" in plan["prompt"]
+    assert "Do not merge" in plan["prompt"]
+
+
+def test_agent_work_falls_back_to_coding_when_no_origin_is_recorded(env):
+    m, book, _ = env
+    plan = service.agent_plan("catduck/app", 7, mirror=m, origins=book)
+    assert plan["ok"] and plan["route"] == "fallback"
+    assert plan["target"] == {"type": "profile", "profile": "coding"}
+    assert "coding" in plan["message"]
+
+
+def test_fallback_profile_is_configurable_and_validated(env):
+    m, book, _ = env
+    m.conf = {**core.DEFAULTS, "fallback_profile": "work"}
+    assert service.agent_plan("catduck/app", 7, mirror=m, origins=book)["target"]["profile"] == "work"
+    book.claim("agent:x")  # unrelated claim
+    m.conf = {**core.DEFAULTS, "fallback_profile": "Not Valid"}
+    plan = service.agent_plan("catduck/app", 7, mirror=m, origins=core.Origins(book.path.with_name("two.db")))
+    assert plan["target"]["profile"] == "coding"
+
+
+def test_legacy_or_damaged_metadata_means_fallback_not_an_error(env, tmp_path):
+    m, _, _ = env
+    bad = tmp_path / "bad.db"
+    bad.write_bytes(b"this is not a database")
+    plan = service.agent_plan("catduck/app", 7, mirror=m, origins=core.Origins(bad))
+    assert plan["ok"] and plan["route"] == "fallback" and plan["target"]["profile"] == "coding"
+    # a row written by an older or hand edited file with an unsafe id is ignored, not trusted
+    odd = core.Origins(tmp_path / "odd.db")
+    odd.record("catduck/app", 7, "fine", "", "coding")
+    db = sqlite3.connect(odd.path)
+    db.execute("UPDATE origin SET session_id='../../evil'")
+    db.commit()
+    db.close()
+    assert odd.lookup("catduck/app", 7) is None
+    plan = service.agent_plan("catduck/app", 7, mirror=m, origins=odd)
+    assert plan["route"] == "fallback"
+
+
+def test_agent_work_only_for_my_pull_requests_unless_hermes_opened_it(env):
+    m, book, _ = env
+    out = service.agent_plan("catduck/app", 9, mirror=m, origins=book)  # opened by someone else in my repo
+    assert not out["ok"] and "did not open" in out["message"]
+    out = service.agent_plan("up/stream", 3, mirror=m, origins=book)
+    assert not out["ok"]
+    book.record("catduck/app", 9, "sess-x", "", "coding")  # a session of mine did open it (for example from a fork)
+    assert service.agent_plan("catduck/app", 9, mirror=m, origins=book)["route"] == "origin"
+
+
+def test_agent_work_is_refused_for_unknown_or_closed_and_double_clicks(env):
+    m, book, _ = env
+    assert not service.agent_plan("nobody/unknown", 1, mirror=m, origins=book)["ok"]
+    assert service.agent_plan("catduck/app", 7, mirror=m, origins=book)["ok"]
+    again = service.agent_plan("catduck/app", 7, mirror=m, origins=book)
+    assert not again["ok"] and "a moment ago" in again["message"]
+    m.db.execute("UPDATE pr SET state='closed' WHERE key='catduck/app#7'")
+    closed = service.agent_plan("catduck/app", 7, mirror=m, origins=core.Origins(book.path.with_name("fresh.db")))
+    assert not closed["ok"] and "not open" in closed["message"]
+
+
+def test_planning_agent_work_never_calls_github(env):
+    m, book, _ = env
+    before = len(m.fetch.calls)
+    service.agent_plan("catduck/app", 7, mirror=m, origins=book)
+    assert len(m.fetch.calls) == before
+
+
+# --------------------------------------------------------------------------- wiring and the page
+
+def test_items_offers_the_accounts_and_pr_identity(env):
+    m, _, _ = env
+    page = service.items(mirror=m)
+    assert page["review"]["default"] == "duckcatgnaf"
+    assert [a["id"] for a in page["review"]["accounts"]] == ["duckcatgnaf", "catduck"]
+
+
+def test_the_hook_and_routes_are_wired():
+    import advanced_github as plugin
+
+    hooks = []
+
+    class Ctx:
+        def register_hook(self, name, fn):
+            hooks.append((name, fn))
+
+        def register_cli_command(self, **_):
+            pass
+
+    plugin.register(Ctx())
+    assert ("post_tool_call", service.record_origin) in hooks
+    api = (ROOT / "dashboard" / "plugin_api.py").read_text()
+    assert '"/review-plan"' in api and '"/agent-plan"' in api
+    manifest = (ROOT / "plugin.yaml").read_text()
+    assert manifest.count("- post_tool_call") == 2
+    for key, default in (("review_account", "duckcatgnaf"), ("review_profile", "coding"), ("fallback_profile", "coding")):
+        assert re.search(rf"{key}:\n(?:    .*\n)*?    default: {default}\n", manifest), key
+
+
+def test_the_page_sends_through_supported_apis_only():
+    js = (ROOT / "desktop" / "plugin.js").read_text()
+    assert "host.composer.submit(" in js and "host.openSession(" in js and "host.newChat(" in js
+    assert "'/review-plan'" in js and "'/agent-plan'" in js
+    assert "Work on comments" in js and "Send review as" in js
+    for brittle in ("querySelector", "MutationObserver", "innerHTML", "dispatchEvent", "KeyboardEvent", "localStorage"):
+        assert brittle not in js, brittle
+    # the review account is chosen from what the backend offers, defaulting to its default
+    assert "review?.default" in js
+    # no credential is read or sent from the page
+    assert not re.search(r"(?i)\b(token|authorization|ghp_|github_pat_)\b", js.split("const SETTINGS_KEY")[0].split("function PrActions")[1])
+
+
+# --------------------------------------------------------------------------- merge (user invoked, gated, confirmed)
+
+HEAD = "a" * 40
+
+
+def merge_node(**over):
+    node = {"state": "OPEN", "isDraft": False, "title": "Mine", "baseRefName": "main", "headRefOid": HEAD,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+            "reviewThreads": {"totalCount": 1, "nodes": [{"isResolved": True}]},
+            "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"state": "SUCCESS"}}}]}}
+    node.update(over)
+    return node
+
+
+class MergeFake(FakeGitHub):
+    """The mirror's fake GitHub plus the live merge query and the merge endpoint. Records every merge call."""
+
+    def __init__(self):
+        super().__init__()
+        self.live = merge_node()
+        self.merges = []
+        self.merge_reply = (200, {"merged": True, "sha": "b" * 40})
+
+    def __call__(self, method, url, headers, body):
+        path = url[len(core.API):]
+        if self.status:
+            return super().__call__(method, url, headers, body)
+        if path == "/graphql" and "mergeStateStatus" in json.loads(body)["query"]:
+            self.calls.append((method, path, headers, None))
+            return 200, {}, json.dumps({"data": {"repository": {"pullRequest": self.live}}}).encode()
+        if method == "PUT" and path.endswith("/merge"):
+            self.merges.append((path, json.loads(body)))
+            self.calls.append((method, path, headers, json.loads(body)))
+            return self.merge_reply[0], {}, json.dumps(self.merge_reply[1]).encode()
+        return super().__call__(method, url, headers, body)
+
+
+@pytest.fixture
+def mrg(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
+    fake = MergeFake()
+    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: 1_800_000_000.0, conf=dict(core.DEFAULTS))
+    fake.mine = [pr_node("catduck/app", 7, "Mine", author="catduck")]
+    fake.owned = [pr_node("catduck/app", 9, "Theirs", author="someone")]
+    fake.review = [pr_node("up/stream", 3, "Asked of me", author="other")]
+    m.poll()
+    yield fake, m, core.Origins(tmp_path / "o.db")
+    m.close()
+
+
+def merged(fake):
+    return fake.merges
+
+
+def test_merge_check_reports_every_gate_and_never_merges(mrg):
+    fake, m, _ = mrg
+    out = service.merge_check("catduck/app", 7, mirror=m)
+    assert out["ok"] and out["can_merge"] and out["head"] == HEAD and out["method"] == "squash"
+    assert [g["id"] for g in out["gates"]] == ["open", "ci", "approval", "threads", "protection"]
+    assert all(g["ok"] for g in out["gates"]) and merged(fake) == []
+
+
+@pytest.mark.parametrize("change,gate", [
+    ({"isDraft": True}, "open"),
+    ({"state": "MERGED"}, "open"),
+    ({"commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"state": "FAILURE"}}}]}}, "ci"),
+    ({"commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"state": "PENDING"}}}]}}, "ci"),
+    ({"commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": None}}]}}, "ci"),
+    ({"commits": {"nodes": [{"commit": {"oid": "c" * 40, "statusCheckRollup": {"state": "SUCCESS"}}}]}}, "ci"),
+    ({"reviewDecision": None}, "approval"),
+    ({"reviewDecision": "REVIEW_REQUIRED"}, "approval"),
+    ({"reviewDecision": "CHANGES_REQUESTED"}, "approval"),
+    ({"reviewThreads": {"totalCount": 2, "nodes": [{"isResolved": True}, {"isResolved": False}]}}, "threads"),
+    ({"reviewThreads": {"totalCount": 101, "nodes": [{"isResolved": True}] * 100}}, "threads"),
+    ({"mergeStateStatus": "BLOCKED"}, "protection"),
+    ({"mergeStateStatus": "BEHIND"}, "protection"),
+    ({"mergeStateStatus": "UNSTABLE"}, "protection"),
+    ({"mergeable": "CONFLICTING"}, "protection"),
+    ({"mergeable": "UNKNOWN"}, "protection"),
+])
+def test_each_failed_gate_blocks_the_merge(mrg, change, gate):
+    fake, m, book = mrg
+    fake.live = merge_node(**change)
+    check = service.merge_check("catduck/app", 7, mirror=m)
+    assert check["ok"] and not check["can_merge"]
+    assert [g["id"] for g in check["gates"] if not g["ok"]] == [gate] and check["message"].startswith("Not ready")
+    out = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
+    assert not out["ok"] and out["message"].startswith("Not merged") and merged(fake) == []
+
+
+def test_merge_needs_the_confirmation_flag(mrg):
+    fake, m, book = mrg
+    for confirmed in (False, None, "true", 1, "yes"):
+        out = service.merge_pr("catduck/app", 7, HEAD, confirmed, mirror=m, origins=book)
+        assert not out["ok"] and "confirmation" in out["message"]
+    assert merged(fake) == []
+    assert service.merge_pr("catduck/app", 7, HEAD, mirror=m, origins=book)["ok"] is False  # default is unconfirmed
+
+
+def test_confirmed_merge_goes_through_the_normal_endpoint_pinned_to_the_head(mrg):
+    fake, m, book = mrg
+    out = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
+    assert out == {"ok": True, "message": "Merged."}
+    assert merged(fake) == [("/repos/catduck/app/pulls/7/merge", {"sha": HEAD, "merge_method": "squash"})]
+    assert m.pr_row("catduck/app", 7)["state"] == "merged"
+    sent = [c for c in fake.calls if c[0] == "PUT" and c[1].endswith("/merge")]
+    assert len(sent) == 1 and set(sent[0][3]) == {"sha", "merge_method"}  # no admin or bypass field
+
+
+def test_merge_is_refused_when_the_head_moved_after_confirmation(mrg):
+    fake, m, book = mrg
+    fake.live = merge_node(headRefOid="d" * 40,
+                           commits={"nodes": [{"commit": {"oid": "d" * 40, "statusCheckRollup": {"state": "SUCCESS"}}}]})
+    out = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
+    assert not out["ok"] and "changed after you confirmed" in out["message"] and merged(fake) == []
+
+
+def test_merge_rejects_a_bad_head_and_unknown_or_foreign_pull_requests(mrg):
+    fake, m, book = mrg
+    for head in (None, "", "abc", "A" * 40, "g" * 40, "a" * 41):
+        assert not service.merge_pr("catduck/app", 7, head, True, mirror=m, origins=book)["ok"]
+    assert not service.merge_pr("nobody/unknown", 1, HEAD, True, mirror=m, origins=book)["ok"]
+    out = service.merge_pr("up/stream", 3, HEAD, True, mirror=m, origins=book)  # only a review was asked of me
+    assert not out["ok"] and "only for your pull requests" in out["message"]
+    assert not service.merge_check("up/stream", 3, mirror=m)["ok"]
+    assert merged(fake) == []
+
+
+def test_a_pull_request_in_my_repository_can_be_merged_by_me(mrg):
+    fake, m, book = mrg
+    assert service.merge_pr("catduck/app", 9, HEAD, True, mirror=m, origins=book)["ok"]
+    assert merged(fake)[0][0] == "/repos/catduck/app/pulls/9/merge"
+
+
+def test_branch_protection_refusal_is_reported_not_bypassed(mrg):
+    fake, m, book = mrg
+    fake.merge_reply = (405, {"message": "Required status check is expected."})
+    out = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
+    assert not out["ok"] and "Required status check" in out["message"]
+    assert len(merged(fake)) == 1  # one normal attempt, no retry with other settings
+    assert m.pr_row("catduck/app", 7)["state"] == "open"
+    fake.merge_reply = (200, {"merged": False, "message": "Not merged."})
+    assert not service.merge_pr("catduck/app", 9, HEAD, True, mirror=m, origins=book)["ok"]
+
+
+def test_merge_double_click_is_refused(mrg):
+    fake, m, book = mrg
+    assert service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)["ok"]
+    fake.live = merge_node()
+    m.db.execute("UPDATE pr SET state='open' WHERE key='catduck/app#7'")
+    again = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
+    assert not again["ok"] and "a moment ago" in again["message"] and len(merged(fake)) == 1
+
+
+def test_merge_method_setting_is_validated(mrg):
+    fake, m, book = mrg
+    for given, used in (("rebase", "rebase"), ("MERGE", "merge"), ("force", "squash"), ("", "squash"), (None, "squash")):
+        m.conf = {**core.DEFAULTS, "merge_method": given}
+        assert service.merge_method(m.conf) == used
+
+
+def test_github_errors_become_messages_not_exceptions(mrg):
+    fake, m, book = mrg
+    fake.status = 401
+    assert not service.merge_check("catduck/app", 7, mirror=m)["ok"]
+    assert not service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)["ok"]
+
+
+def test_nothing_merges_automatically():
+    """Merge is reachable only from the confirmed route; review, agent planning and the hook never touch it."""
+    src = {n: (ROOT / n).read_text() for n in ("core.py", "service.py", "dashboard/plugin_api.py", "__init__.py", "desktop/plugin.js")}
+    callers = [n for n, t in src.items() if "merge_pr(" in t or ".merge(" in t]
+    assert sorted(callers) == ["core.py", "dashboard/plugin_api.py", "service.py"]
+    service_src = src["service.py"]
+    for name in ("review_plan", "agent_plan", "record_origin"):
+        body = service_src.split(f"def {name}(")[1].split("\ndef ")[0]
+        assert "merge_pr" not in body and ".merge(" not in body, name
+    assert "merge" not in src["__init__.py"]
+    # the only write to a pull request is the normal merge endpoint, pinned to a head; no admin or auto-merge calls
+    for text in src.values():
+        for forbidden in ("--admin", "enablePullRequestAutoMerge", "enable_auto_merge", "enforce_admins", "bypass_pull_request"):
+            assert forbidden not in text, forbidden
+    assert src["core.py"].count('"PUT", f"/repos/{repo}/pulls/') == 1
+
+
+def test_the_page_confirms_before_merging():
+    js = (ROOT / "desktop" / "plugin.js").read_text()
+    assert "ConfirmDialog" in js and "'/merge-check'" in js and "'/merge'" in js
+    start = js.index("const startMerge")
+    confirm = js.index("const confirmMerge")
+    assert "'/merge-check'" in js[start:confirm] and "'/merge'" not in js[start:confirm].replace("'/merge-check'", "")
+    assert js.count("'/merge'") == 1 and "confirmed: true" in js[confirm:confirm + 300]
+    assert "head: merge.head" in js  # the exact head that was checked
+    assert js.index("const confirmMerge") < js.index("onConfirm: confirmMerge") and "destructive: true" in js
+    assert "'/merge'" not in js.split("function PrActions")[0].split("function runPlan")[0]

@@ -70,5 +70,6 @@ def _cli(args: Any) -> None:
 
 def register(ctx: Any) -> None:
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
+    ctx.register_hook("post_tool_call", service.record_origin)
     ctx.register_cli_command(name="advanced-github", help="Your GitHub notifications: poll, list, status",
                              setup_fn=_cli_setup, handler_fn=_cli)
