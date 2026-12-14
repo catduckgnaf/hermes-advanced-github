@@ -245,7 +245,7 @@ def test_ignored_repositories_are_hidden_and_cannot_be_mutated(gh):
     assert {t["id"] for t in m.threads("all")} == {"3"}
     assert m.counts()["total"] == 1 and m.counts()["unread"] == 1
     prs = m.pull_requests()
-    assert {p["key"] for rows in prs.values() for p in rows} == {"visible/repo#5"}
+    assert {p["key"] for rows in prs.values() for p in rows} == {"up/stream#5"}
     assert m.pr_row("other/repo", 4) is None
     before = len([call for call in fake.calls if call[0] in ("PATCH", "DELETE", "PUT")])
     assert not m.act("1", "read")["ok"]
