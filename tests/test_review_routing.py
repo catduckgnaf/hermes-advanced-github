@@ -121,7 +121,7 @@ def test_planning_a_review_only_reads_github_and_never_carries_a_token(env):
     assert plan["target"] == {"type": "profile", "profile": "coding"}
     for forbidden in ("approve", "merge", "request changes", "Never print, copy or write a token"):
         assert forbidden in plan["prompt"]
-    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message"}
+    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message", "head"}
 
 
 def test_review_only_for_a_pull_request_the_page_lists(env):
@@ -346,8 +346,11 @@ def test_the_hook_and_routes_are_wired():
 
 def test_the_page_sends_through_supported_apis_only():
     js = (ROOT / "desktop" / "plugin.js").read_text()
-    assert "host.composer.submit(" in js and "host.openSession(" in js and "host.newChat(" in js
-    assert "'/review-plan'" in js and "'/agent-plan'" in js
+    # Review and Work on comments run detached: no chat opens, nothing navigates, the composer is never used
+    for foreground in ("host.composer", "host.newChat(", "host.navigate(PATH"):
+        assert foreground not in js.split("function PrActions")[0].split("// Review and agent work")[1], foreground
+    assert js.count("host.openSession(") == 1 and "function openResult" in js  # only the Open result control
+    assert "host.requestProfile(" in js and "'/run-start'" in js
     assert "Work on comments" in js and "`Review as ${target}`" in js
     assert "className: 'agh-review-button'" in js
     assert ".agh-review-button{min-height:44px;" in js

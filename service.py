@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any, Optional
 
-from . import auto, core
+from . import auto, core, ledger, runs as runbook
 
 log = logging.getLogger("advanced-github")
 
@@ -38,7 +38,8 @@ def refresh(force: bool = False, mirror: Optional[core.Mirror] = None) -> dict:
             m.close()
 
 
-def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mirror] = None) -> dict:
+def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mirror] = None,
+          runs: Optional[runbook.Runs] = None) -> dict:
     """Everything the page shows: inbox threads (``unread`` or ``all``, one category), unread counts per
     category, open pull requests and poll status. Polls first when due, so an open page stays current even
     where the gateway hook does not run."""
@@ -49,7 +50,7 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
         category = category if category in core.CATEGORIES else "all"
         return {**m.counts(), **m.status(), "view": view, "category": category,
                 "categories": [{"id": k, "label": v} for k, v in core.CATEGORIES.items()],
-                "review": _accounts(m), "auto": auto.status(m),
+                "review": _accounts(m), "auto": auto.status(m), "runs": _runs(runs).latest(),
                 "threads": m.threads("all" if view == "all" else "unread", category),
                 "pull_requests": m.pull_requests()}
     finally:
@@ -183,17 +184,17 @@ def _open_pr(m: core.Mirror, repo: Any, number: Any) -> tuple[Optional[dict], st
         return None, "That pull request is not open."
     # The mirror can be minutes old: ask GitHub now, and refuse when it is closed or the answer is unavailable.
     try:
-        live = m.live_pr_state(repo, n)
+        live, head = m.live_pr(repo, n)
     except core.GitHubError as exc:
         return None, f"Could not confirm on GitHub that it is still open ({exc})."
     if live != "open":
         return None, ("That pull request is no longer open on GitHub." if live == "closed"
                       else "Could not confirm on GitHub that it is still open.")
-    return pr, ""
+    return {**pr, "head": head}, ""
 
 
 def review_plan(repo: Any, number: Any, account: Optional[str] = None, mirror: Optional[core.Mirror] = None,
-                origins: Optional[core.Origins] = None) -> dict:
+                origins: Optional[core.Origins] = None, claim: bool = True) -> dict:
     """Plan a review: which account, which profile, what to send. Nothing is sent or posted here. The account
     defaults to the dedicated review account; the only other choice is this profile's own login."""
     own = mirror is None
@@ -205,12 +206,12 @@ def review_plan(repo: Any, number: Any, account: Optional[str] = None, mirror: O
         chosen, note = choose_reviewer(_accounts(m), pr.get("author"), account)
         if not chosen:
             return {"ok": False, "message": note}
-        if not (origins or core.Origins()).claim(f"review:{repo}#{pr['number']}:{chosen['id'].lower()}"):
+        if claim and not (origins or core.Origins()).claim(f"review:{repo}#{pr['number']}:{chosen['id'].lower()}"):
             return {"ok": False, "message": "That review was requested a moment ago."}
         profile = core.profile_setting(m.conf, "review_profile")
         prompt = REVIEW_PROMPT.format(repo=repo, number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}",
                                       account=chosen["id"], how=REVIEW_HOW[chosen["kind"]].format(account=chosen["id"]))
-        return {"ok": True, "kind": "review", "account": chosen["id"], "prompt": prompt,
+        return {"ok": True, "kind": "review", "account": chosen["id"], "prompt": prompt, "head": pr["head"],
                 "target": {"type": "profile", "profile": profile},
                 "message": f"Review as {chosen['id']} sent to {profile}." + (f" {note}" if note else "")}
     finally:
@@ -219,7 +220,7 @@ def review_plan(repo: Any, number: Any, account: Optional[str] = None, mirror: O
 
 
 def agent_plan(repo: Any, number: Any, mirror: Optional[core.Mirror] = None,
-               origins: Optional[core.Origins] = None) -> dict:
+               origins: Optional[core.Origins] = None, claim: bool = True) -> dict:
     """Plan agent work on a pull request's comments and review findings. Goes to the Hermes session that opened
     the pull request when one was recorded; otherwise (a pull request opened by hand, before this was recorded,
     or with a damaged record) to the fallback profile. ``fallback`` is always returned so the page can use it
@@ -234,7 +235,7 @@ def agent_plan(repo: Any, number: Any, mirror: Optional[core.Mirror] = None,
         origin = book.lookup(repo, pr["number"])
         if not pr.get("mine") and not origin:
             return {"ok": False, "message": "You did not open this pull request, so no agent is sent to it."}
-        if not book.claim(f"agent:{repo}#{pr['number']}"):
+        if claim and not book.claim(f"agent:{repo}#{pr['number']}"):
             return {"ok": False, "message": "An agent was sent to that pull request a moment ago."}
         fallback = {"type": "profile", "profile": core.profile_setting(m.conf, "fallback_profile")}
         prompt = AGENT_PROMPT.format(repo=repo, number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}")
@@ -243,11 +244,93 @@ def agent_plan(repo: Any, number: Any, mirror: Optional[core.Mirror] = None,
             message = "Sent to the session that opened this pull request."
         else:
             target, message = fallback, f"No Hermes session is recorded for this pull request; sent to {fallback['profile']}."
-        return {"ok": True, "kind": "agent", "route": "origin" if origin else "fallback", "prompt": prompt,
+        return {"ok": True, "kind": "agent", "route": "origin" if origin else "fallback", "prompt": prompt, "head": pr["head"],
                 "target": target, "fallback": fallback, "message": message}
     finally:
         if own:
             m.close()
+
+
+# --------------------------------------------------------------------------- background runs
+#
+# Review and Work on comments run detached: the page starts them through the gateway's session API and reports how
+# they go; nothing opens a chat or touches the composer. ``runs.py`` keeps one record per action, pull request and
+# head commit, so a double click, a second window, a reload or a restart never starts a second run for the same
+# commit. A record holds ids and a short reason only; the plugin never holds or sends a reviewer credential.
+
+def _runs(runs: Optional[runbook.Runs]) -> runbook.Runs:
+    return runs or runbook.Runs()
+
+
+def run_start(action: Any, repo: Any, number: Any, account: Optional[str] = None, retry: Any = False,
+              mirror: Optional[core.Mirror] = None, origins: Optional[core.Origins] = None,
+              runs: Optional[runbook.Runs] = None) -> dict:
+    """Plan the action (same account choice, self-review refusal and routing as before), then open its run for the
+    pull request's live head. ``started`` is true only for a new run: that caller sends the returned plan. An
+    active run, or one already completed for this head, answers with that run and nothing to send. A failed or
+    cancelled run is started again only with ``retry``."""
+    if action not in runbook.ACTIONS:
+        return {"ok": False, "message": "Not an action."}
+    planner = review_plan if action == "review" else agent_plan
+    kwargs = {"account": account} if action == "review" else {}
+    plan = planner(repo, number, mirror=mirror, origins=origins, claim=False, **kwargs)
+    if not plan.get("ok"):
+        return plan
+    head = plan.get("head") or ""
+    if not core.HEAD_RE.match(head):
+        return {"ok": False, "message": "Could not read the pull request's current commit from GitHub."}
+    how, row = _runs(runs).start(action, repo, int(number), head, plan.get("account", ""), retry=retry is True)
+    if how == "error" or not row:
+        return {"ok": False, "message": "The run record could not be written, so nothing was started."}
+    run = runbook.public(row)
+    if how == "started":
+        broadcast()
+        return {"ok": True, "started": True, "run": run, "plan": plan, "message": plan["message"]}
+    note = {"active": "Already running for this commit.", "done": "Already completed for this commit.",
+            "retry": "That run did not finish. Use Retry to start it again."}[how]
+    return {"ok": how != "retry", "started": False, "run": run, "message": note}
+
+
+def run_report(run_id: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,
+               admission_id: Any = None, sending: Any = False, runs: Optional[runbook.Runs] = None,
+               read=None) -> dict:
+    """The page says how a run is going. Only a known run can change, a finished one never does. An admitted run
+    ends only when Hermes' own store shows its admission ended (``ledger.verified_end``), and then as the store
+    says, whatever the page reported; until then the page's report is kept as the reason and the run stays open."""
+    if not isinstance(run_id, str) or not run_id:
+        return {"ok": False, "message": "Not a run."}
+    book = _runs(runs)
+    verified = None
+    if state in runbook.TERMINAL:
+        current = book.get(run_id)
+        if current and current["state"] not in runbook.TERMINAL:
+            verified = ledger.verified_end(current, profile, session_id, admission_id,
+                                           **({"read": read} if read is not None else {}))
+    if verified:
+        state, detail = verified
+    row = book.report(run_id, state, detail, profile, session_id, admission_id, sending=sending is True,
+                      receipt=verified is not None)
+    if not row:
+        return {"ok": False, "message": "Unknown run."}
+    broadcast()
+    return {"ok": True, "run": runbook.public(row)}
+
+
+def run_cancel(run_id: Any, runs: Optional[runbook.Runs] = None) -> dict:
+    """The user cancelled. A run that never reached the gateway is cancelled here; one that did stays as it is until
+    the gateway says how it ended, and the page asks the gateway to interrupt it."""
+    if not isinstance(run_id, str) or not run_id:
+        return {"ok": False, "message": "Not a run."}
+    row = _runs(runs).cancel(run_id)
+    if not row:
+        return {"ok": False, "message": "Unknown run."}
+    broadcast()
+    return {"ok": True, "run": runbook.public(row)}
+
+
+def run_active(runs: Optional[runbook.Runs] = None) -> dict:
+    """Runs still queued or running, for the page to follow (also after a reload or restart)."""
+    return {"ok": True, "runs": [runbook.public(r) for r in _runs(runs).active()]}
 
 
 def _merge_target(m: core.Mirror, repo: Any, number: Any) -> tuple[Optional[dict], str]:
@@ -427,6 +510,27 @@ def auto_verify(key: Any, mirror: Optional[core.Mirror] = None, ledger: Any = No
     finally:
         if own:
             m.close()
+
+
+def auto_run(key: Any, ledger: Any = None, runs: Optional[runbook.Runs] = None) -> dict:
+    """Open the background run for a claimed automatic send, so automatic and manual sends share one path and one
+    one-run-per-head rule. Only a key the caller was handed (a claimed row) can open a run, for that row's head."""
+    if not isinstance(key, str) or not ACK_KEY_RE.match(key):
+        return {"ok": False, "message": "Not an automation key."}
+    row = (ledger or auto.Ledger()).claimed(key)
+    if not row:
+        return {"ok": False, "message": "That send is not waiting for an answer."}
+    action = "review" if key.endswith(":own-review") else "work"
+    how, rec = _runs(runs).start(action, row["repo"], row["number"], row["head"])
+    if how == "error" or not rec:
+        return {"ok": False, "message": "The run record could not be written, so nothing was started."}
+    broadcast() if how == "started" else None
+    if how == "retry":
+        # The last run for this head failed or was cancelled: nothing was started, so the send must not be settled
+        # as sent. The page acknowledges it as failed and the ledger applies its own retry policy.
+        return {"ok": False, "started": False, "retry": True, "run": runbook.public(rec),
+                "message": "The earlier run for this commit did not finish, so nothing was started."}
+    return {"ok": True, "started": how == "started", "run": runbook.public(rec)}
 
 
 def auto_ack(key: Any, ok: Any, detail: Any = "", ledger: Any = None) -> dict:

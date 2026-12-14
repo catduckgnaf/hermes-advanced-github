@@ -660,12 +660,18 @@ class Mirror:
         r = self.db.execute("SELECT * FROM pr WHERE key=?", (f"{repo}#{number}",)).fetchone()
         return dict(r) if r and not is_ignored_repo(self.conf, repo) else None
 
-    def live_pr_state(self, repo: str, number: int) -> str:
-        """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``),
-        or ``""`` when GitHub did not say. Callers treat anything but ``open`` as not open."""
+    def live_pr(self, repo: str, number: int) -> tuple[str, str]:
+        """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``, ``""``
+        when GitHub did not say) and its current head commit (``""`` when not a full commit id). One read."""
         _, _, out = self._call("GET", f"/repos/{repo}/pulls/{int(number)}")
-        state = str((out or {}).get("state") or "").lower() if isinstance(out, dict) else ""
-        return state if state in ("open", "closed") else ""
+        out = out if isinstance(out, dict) else {}
+        state = str(out.get("state") or "").lower()
+        head = str((out.get("head") or {}).get("sha") or "").lower() if isinstance(out.get("head"), dict) else ""
+        return (state if state in ("open", "closed") else ""), (head if HEAD_RE.match(head) else "")
+
+    def live_pr_state(self, repo: str, number: int) -> str:
+        """The state half of ``live_pr``. Callers treat anything but ``open`` as not open."""
+        return self.live_pr(repo, number)[0]
 
     # ------------------------------------------------------------------ merging
 
