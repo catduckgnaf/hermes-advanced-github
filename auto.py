@@ -411,10 +411,9 @@ def _handle(m, led: Ledger, book: core.Origins, repo: str, steps: list, entry: d
     if "work" in steps:
         origin = book.lookup(repo, n)
         capped = led.rounds(repo, n) >= core.auto_work_rounds(m.conf)
-        if not others:
-            mark("work", "waiting", "No review on this head yet.")
-        elif not blocking:
-            mark("work", "waiting", "No requested changes or open threads on this head.")
+        if not blocking:  # requested changes and unresolved threads are independent triggers; no review is needed
+            mark("work", "waiting", "No requested changes or open threads on this head." if others
+                 else "No review or open threads on this head yet.")
         elif not (author.lower() == login or origin):
             mark("work", "skipped", "You did not open this pull request, so no agent is sent to it.")
         elif capped:

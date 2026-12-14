@@ -470,6 +470,18 @@ def test_next_plans_hands_out_only_active_steps(tmp_path, monkeypatch):
     assert env.led.get(REPO, 3, OLD, "work")["state"] == "queued"
 
 
+def test_work_is_queued_for_unresolved_threads_without_any_review_on_the_head(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "work")
+    env.book.record(REPO, 7, "sess-1", "", "coding")
+    env.fake.nodes = [pr_node(unresolved=1)]
+    assert len(env.tick()["queued"]) == 1
+    (tmp_path / "quiet").mkdir()
+    env2 = make(tmp_path / "quiet", monkeypatch, "work")
+    env2.fake.nodes = [pr_node()]
+    assert env2.tick()["queued"] == []
+    assert env2.rows("work")[0]["state"] == "waiting" and "No review or open threads" in env2.rows("work")[0]["detail"]
+
+
 def test_drafts_are_left_alone(tmp_path, monkeypatch):
     env = make(tmp_path, monkeypatch, "own-review+work+merge", auto_review_released=REPO)
     env.fake.nodes = [pr_node(draft=True, reviews=[approved()])]
