@@ -36,6 +36,7 @@ class FakeGitHub:
         self.not_modified = False
         self.status = None
         self.live = {}         # "owner/name#n" -> live state for GET /repos/o/r/pulls/n (default open)
+        self.done = set()      # thread ids marked done (DELETE /notifications/threads/{id})
 
     def __call__(self, method, url, headers, body):
         path = url[len(API):]
@@ -47,7 +48,13 @@ class FakeGitHub:
         if path.startswith("/notifications?"):
             if self.not_modified and "If-Modified-Since" in headers:
                 return 304, {"x-poll-interval": "60"}, b""
-            return 200, {"x-poll-interval": "90", "last-modified": "Sat, 13 Dec 2026 10:00:00 GMT"}, json.dumps(self.notes).encode()
+            # Like GitHub: ``all=true`` also returns notifications marked done, unless ``is_done=false`` is sent.
+            notes = [n for n in self.notes if n["id"] not in self.done] if "is_done=false" in path else self.notes
+            return 200, {"x-poll-interval": "90", "last-modified": "Sat, 13 Dec 2026 10:00:00 GMT"}, json.dumps(notes).encode()
+        m = re.match(r"^/notifications/threads/(\d+)$", path)
+        if method == "DELETE" and m:
+            self.done.add(m.group(1))
+            return 204, {}, b""
         if path == "/graphql":
             q = json.loads(body)
             data = {}
@@ -153,6 +160,50 @@ def test_actions_write_back_to_github(gh):
                     ("PUT", "/notifications/threads/3/subscription"), ("DELETE", "/notifications/threads/3")]
     assert [t["id"] for t in m.threads("all")] == ["1"] and not m.threads("all")[0]["unread"]
     assert not m.act("../x", "read")["ok"] and not m.act("1", "rm")["ok"]
+
+
+def test_done_threads_stay_done_after_the_next_poll(gh):
+    """GitHub keeps returning done notifications for ``all=true``; the mirror must ask for inbox threads only, or a
+    thread marked Done comes straight back on the next full refresh."""
+    fake, m, clock = gh
+    fake.notes = [note(1, "o/r", "Issue", "One", unread=False), note(2, "o/r", "Issue", "Two", unread=False)]
+    m.poll()
+    assert m.act("1", "done")["ok"]
+    assert fake.done == {"1"} and [t["id"] for t in m.threads("all")] == ["2"]
+    clock["now"] += core.FULL_EVERY + 1
+    assert m.poll() in ("changed", "unchanged")
+    assert [t["id"] for t in m.threads("all")] == ["2"], "a thread marked Done on GitHub came back"
+    listed = [c[1] for c in fake.calls if c[1].startswith("/notifications?")]
+    assert listed and all("is_done=false" in p for p in listed)
+
+
+def test_threads_already_done_on_github_are_not_mirrored(gh):
+    fake, m, _ = gh
+    fake.notes = [note(1, "o/r", "Issue", "Inbox"), note(2, "o/r", "Issue", "Done elsewhere", unread=False)]
+    fake.done = {"2"}
+    m.poll()
+    assert [t["id"] for t in m.threads("all")] == ["1"]
+    assert m.counts()["total"] == 1
+
+
+def test_done_that_github_refuses_keeps_the_thread_and_reports_why(gh):
+    fake, m, _ = gh
+    fake.notes = [note(1, "o/r", "Issue", "One")]
+    m.poll()
+    fake.status = 403
+    for action in ("done", "mute"):
+        out = service.act("1", action, mirror=m)
+        assert out["ok"] is False and "403" in out["message"] and "nope" in out["message"]
+        assert [t["id"] for t in m.threads("all")] == ["1"]
+
+
+def test_desktop_page_shows_a_failed_action_as_an_error():
+    """The page used to show a refused Done as a low-key info pop-up; it must be an error."""
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[1] / "desktop" / "plugin.js").read_text()
+    start = js.index("const done = res =>")
+    handler = js[start:js.index("}", js.index("queryClient.invalidateQueries", start))]
+    assert "kind: 'error'" in handler and "kind: 'info'" not in handler
 
 
 def test_read_all_and_bad_repo(gh):
