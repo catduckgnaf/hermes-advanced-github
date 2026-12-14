@@ -461,11 +461,13 @@ def test_queued_sends_of_a_paused_step_are_not_claimed_while_another_step_stays_
 
 def test_next_plans_hands_out_only_active_steps(tmp_path, monkeypatch):
     env = make(tmp_path, monkeypatch, "own-review+work", auto_review_released=REPO, auto_paused=f"{REPO}:work")
+    monkeypatch.setattr(auto, "run_pass", lambda *a, **k: {"ok": True})   # the hand-out alone, not a fresh pass
+    env.fake.live_heads = {3: ("OPEN", OLD), 4: ("OPEN", OLD)}
     assert env.led.queue(REPO, 3, OLD, "work", {}, "queued", 1)
     assert env.led.queue(REPO, 4, OLD, "own-review", {}, "queued", 2)
-    env.fake.nodes = []
-    seen = {p["step"] for p in auto.next_plans(env.m, env.led, env.book)["plans"]}
-    assert seen <= {"own-review"} and env.led.get(REPO, 3, OLD, "work")["state"] == "queued"
+    plans = auto.next_plans(env.m, env.led, env.book)["plans"]
+    assert [(p["number"], p["step"]) for p in plans] == [(4, "own-review")]
+    assert env.led.get(REPO, 3, OLD, "work")["state"] == "queued"
 
 
 def test_drafts_are_left_alone(tmp_path, monkeypatch):
