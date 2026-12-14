@@ -332,7 +332,7 @@ let calls, notes, restCalls, scripted
 const reset = (over = {}) => {
   calls = []; notes = []; restCalls = []
   scripted = { receipts: [{ status: 'started' }], capabilities: ['durable-admission-v1', 'event-replay-v1'], routes: [{ connectionId: 'c1', mode: 'local', profile: 'coding', targetProfile: 'coding' },
-    { connectionId: 'c1', mode: 'local', profile: 'work', targetProfile: 'work' }], fail: {}, ...over }
+    { connectionId: 'c1', mode: 'local', profile: 'work', targetProfile: 'work' }], fail: {}, seen: 0, ...over }
   host.notified = notes
   host.navigated = 0; host.opened = []
   host.composer = new Proxy({}, { get() { host.foreground = (host.foreground || 0) + 1; return () => false } })
@@ -359,7 +359,11 @@ const settle = () => new Promise(r => setImmediate(r))
 const ctx = () => ({ setTimeout: fn => { if (!hang) fn(); return 0 }, rest: async (path, opts) => {
   restCalls.push([path, opts?.body])
   if (path === '/run-start') return scripted.start
-  if (path === '/run-report') return { ok: true, run: { id: opts.body.run, state: opts.body.state || 'running' } }
+  if (path === '/run-report') {
+    let state = opts.body.state || 'running'
+    if (scripted.cancelOn && (opts.body.detail === 'Sending.' || opts.body.state === 'running') && ++scripted.seen === scripted.cancelOn) state = 'cancelled'
+    return { ok: true, run: { id: opts.body.run, state } }
+  }
   if (path === '/run-cancel') return { ok: true, run: scripted.cancelled }
   return { ok: true }
 } })
@@ -402,6 +406,14 @@ for (const [name, over] of [['noCap', { capabilities: ['event-replay-v1'] }], ['
 reset(); const sdk = host.requestProfile; host.requestProfile = undefined
 out.noApi = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
 out.noApiForeground = foreground(); host.requestProfile = sdk
+
+// ---- a cancel that lands while the run is starting is honored at every step before and after admission ----------
+for (const at of [1, 2, 3]) {
+  reset({ cancelOn: at })
+  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
+  out[`cancelAt${at}`] = { ok: res.ok, cancelled: !!res.cancelled, methods: methods().filter(m => !['retain', 'release'].includes(m)),
+    failedReports: reports().filter(r => r.state === 'failed').length, foreground: foreground(), released: methods().includes('release') }
+}
 
 // ---- start failures end in failed with a reason ---------------------------------------------------------------
 for (const [name, fail] of [['createFails', { 'session.create': 'quota' }], ['submitFails', { 'prompt.submit': 'queue full' }]]) {
@@ -553,6 +565,21 @@ def test_without_a_supported_background_api_nothing_is_sent_and_there_is_no_fore
 def test_a_host_without_profile_requests_refuses_instead_of_using_the_composer(page):
     assert page["noApi"]["ok"] is False and "cannot run work in the background" in page["noApi"]["why"]
     assert page["noApiForeground"] == 0
+
+
+@needs_node
+def test_a_cancel_during_startup_never_sends_and_stops_anything_already_admitted(page):
+    # Cancelled before the session exists, and again right before the prompt: nothing is submitted.
+    first, second, third = page["cancelAt1"], page["cancelAt2"], page["cancelAt3"]
+    assert first["methods"] == ["runtime.describe"]
+    assert second["methods"] == ["runtime.describe", "session.create"]
+    for got in (first, second):
+        assert got["ok"] is False and got["cancelled"] is True and got["failedReports"] == 0
+        assert "prompt.submit" not in got["methods"] and got["foreground"] == 0 and got["released"] is True
+    # Cancelled in the instant after admission: the admitted prompt is interrupted, and the run is not followed.
+    assert third["ok"] is False and third["cancelled"] is True and third["failedReports"] == 0
+    assert third["methods"] == ["runtime.describe", "session.create", "prompt.submit", "prompt.cancel"]
+    assert third["foreground"] == 0 and third["released"] is True
 
 
 @needs_node

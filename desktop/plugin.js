@@ -53,6 +53,7 @@ const CSS = `
 .agh-row-title{font-size:13px;font-weight:600;line-height:18px;margin:0;overflow-wrap:anywhere}
 .agh-meta{font-size:11px;color:var(--ui-text-tertiary);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .agh-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px}
+.agh-review-button{min-height:44px;padding-inline:14px;font-size:13px;font-weight:600}
 .agh-note{font-size:12px;line-height:18px;color:var(--ui-text-secondary);padding:8px 12px;border-radius:8px;background:var(--ui-bg-secondary)}
 .agh-foot{font-size:11px;color:var(--ui-text-quaternary)}
 .agh-settings{display:flex;flex-direction:column;gap:10px;max-width:560px;padding:4px 0}
@@ -172,10 +173,20 @@ async function detach(route) {
 const report = (ctx, run, body) => ctx.rest('/run-report', { method: 'POST', body: { run, ...body } })
   .then(res => { queryClient.invalidateQueries({ queryKey: KEY }); return res }, () => null)
 
+class Cancelled extends Error {}
+
+// A cancel that lands before the gateway admits the run settles the record as cancelled; read it back right
+// before anything is sent, so a run cancelled while it was starting is never submitted.
+async function stillWanted(ctx, run) {
+  const now = await report(ctx, run.id, { detail: 'Sending.' })
+  if (now?.run && now.run.state !== 'queued' && now.run.state !== 'running') throw new Cancelled('Cancelled before it was sent.')
+}
+
 // The session to submit to: the recorded one when the gateway can still use it, else a hidden session in the
 // fallback profile. Both stay in the background; the fallback is reported on the row.
-async function startOn(route, profile, run, prompt, session) {
+async function startOn(ctx, route, profile, run, prompt, session) {
   const req = (r, method, params) => host.requestProfile(r, method, { profile, ...params })
+  await stillWanted(ctx, run)
   let sid = session
   if (sid) {
     try {
@@ -189,6 +200,7 @@ async function startOn(route, profile, run, prompt, session) {
     sid = made?.session_id
     if (!sid) throw new Error('The gateway did not return a session.')
   }
+  await stillWanted(ctx, run)
   const sent = await req(route, 'prompt.submit', { session_id: sid, text: prompt, submission_id: run.submission_id })
   if (!sent?.admission_id) throw new Error('The gateway did not accept the request.')
   return { session_id: sid, admission_id: sent.admission_id }
@@ -243,12 +255,13 @@ async function launch(ctx, started) {
   try {
     const profile = target.profile
     const route = await routeFor(profile)
+    let live = route
     await detach(route)
     release = await hold(route)
     let where = null
     let note = ''
     if (target.type === 'session') {
-      where = await startOn(route, profile, run, plan.prompt, target.session_id)
+      where = await startOn(ctx, route, profile, run, plan.prompt, target.session_id)
       if (!where) note = ` That session could not be used in the background; sent to ${plan.fallback.profile}.`
     }
     let used = profile
@@ -259,19 +272,30 @@ async function launch(ctx, started) {
         await detach(fb)
         release?.()
         release = await hold(fb)
-        where = await startOn(fb, used, run, plan.prompt, null)
+        live = fb
+        where = await startOn(ctx, fb, used, run, plan.prompt, null)
       } else {
-        where = await startOn(route, used, run, plan.prompt, null)
+        where = await startOn(ctx, route, used, run, plan.prompt, null)
       }
     }
-    await report(ctx, run.id, { state: 'running', detail: `Sent to ${used}.${note}`, profile: used,
+    const logged = await report(ctx, run.id, { state: 'running', detail: `Sent to ${used}.${note}`, profile: used,
       session_id: where.session_id, admission_id: where.admission_id })
+    if (logged?.run?.state === 'cancelled') {
+      // A cancel landed in the instant between the last check and the gateway's admission: stop what was admitted.
+      try {
+        await host.requestProfile(live, 'prompt.cancel', { profile: used, session_id: where.session_id, admission_id: where.admission_id })
+      } catch { /* the record already says cancelled; nothing else to report */ }
+      release?.()
+      release = null
+      return { ok: false, why: 'Cancelled before it was sent.', cancelled: true }
+    }
     const handoff = release
     release = null
     void follow(ctx, { ...run, profile: used, session_id: where.session_id, admission_id: where.admission_id }, handoff)
     return { ok: true, note }
   } catch (err) {
     release?.()
+    if (err instanceof Cancelled) return { ok: false, why: err.message, cancelled: true }
     const why = err instanceof Unsupported ? err.message : `Could not start: ${err?.message || 'the gateway refused'}`
     await report(ctx, run.id, { state: 'failed', detail: why })
     return { ok: false, why }
@@ -412,7 +436,7 @@ function PrActions({ ctx, pr, review, runs }) {
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   return jsxs('div', { className: 'agh-actions', children: [
-    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !eligible.length || !!mine.review?.active,
+    jsx(Button, { size: 'sm', className: 'agh-review-button', variant: 'outline', disabled: busy || !eligible.length || !!mine.review?.active,
       title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
         : target ? `Ask for one review as ${target}. Nothing is posted until the agent does it.` : 'Choose which account reviews',
       onClick: () => (target ? run('review', asked ? { account: asked } : {}, () => setPicking(false))

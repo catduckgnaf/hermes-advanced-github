@@ -352,6 +352,9 @@ def test_the_page_sends_through_supported_apis_only():
     assert js.count("host.openSession(") == 1 and "function openResult" in js  # only the Open result control
     assert "host.requestProfile(" in js and "'/run-start'" in js
     assert "Work on comments" in js and "`Review as ${target}`" in js
+    assert "className: 'agh-review-button'" in js
+    assert ".agh-review-button{min-height:44px;" in js
+    assert ".agh-actions{display:flex;flex-wrap:wrap;" in js
     for brittle in ("querySelector", "MutationObserver", "innerHTML", "dispatchEvent", "KeyboardEvent", "localStorage"):
         assert brittle not in js, brittle
     # the review account is chosen from what the backend offers, defaulting to its default
