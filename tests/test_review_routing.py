@@ -132,7 +132,11 @@ def test_a_double_click_is_refused_then_allowed_after_the_window(env):
     again = service.review_plan("catduck/app", 7, mirror=m, origins=book)
     assert first["ok"] and not again["ok"] and "a moment ago" in again["message"]
     other_account = service.review_plan("catduck/app", 7, account="catduck", mirror=m, origins=book)
-    assert other_account["ok"]
+    assert not other_account["ok"] and "opened this pull request" in other_account["message"]  # author: refused
+    # a different account is its own request, not blocked by the first one's double-click guard
+    assert service.review_plan("up/stream", 3, mirror=m, origins=book)["ok"]
+    assert service.review_plan("up/stream", 3, account="catduck", mirror=m, origins=book)["ok"]
+    assert not service.review_plan("up/stream", 3, account="catduck", mirror=m, origins=book)["ok"]
 
 
 def test_profile_settings_fall_back_when_invalid(env):
