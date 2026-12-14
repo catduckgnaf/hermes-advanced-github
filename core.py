@@ -814,29 +814,26 @@ class Mirror:
         if not max_age_days and not max_items:
             return 0
         now_ts = self.clock() if now is None else float(now)
-        rows = [dict(r) for r in self.db.execute("SELECT id, repo, updated_at, last_read_at FROM thread WHERE unread=0")
-                if not is_ignored_repo(self.conf, r["repo"])]
-        if not rows:
-            return 0
-        to_remove: set[str] = set()
-        if max_age_days:
-            cutoff = now_ts - max_age_days * 86400
-            for r in rows:
-                ts = _read_timestamp(r)
-                if ts is not None and ts < cutoff:
-                    to_remove.add(r["id"])
-        if max_items and len(rows) > max_items:
-            ordered = sorted(rows, key=lambda r: (
-                1 if _read_timestamp(r) is not None else 0,
-                _read_timestamp(r) or 0.0,
-                _thread_sort_id(r["id"]),
-            ), reverse=True)
-            for r in ordered[max_items:]:
-                to_remove.add(r["id"])
-        if not to_remove:
-            return 0
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT id, repo, updated_at, last_read_at FROM thread WHERE unread=0")
+                if not is_ignored_repo(self.conf, r["repo"])]
+            to_remove: set[str] = set()
+            if max_age_days:
+                cutoff = now_ts - max_age_days * 86400
+                for r in rows:
+                    ts = _read_timestamp(r)
+                    if ts is not None and ts < cutoff:
+                        to_remove.add(r["id"])
+            if max_items and len(rows) > max_items:
+                ordered = sorted(rows, key=lambda r: (
+                    1 if _read_timestamp(r) is not None else 0,
+                    _read_timestamp(r) or 0.0,
+                    _thread_sort_id(r["id"]),
+                ), reverse=True)
+                for r in ordered[max_items:]:
+                    to_remove.add(r["id"])
             removed = 0
             for tid in sorted(to_remove):
                 removed += self.db.execute("DELETE FROM thread WHERE id=? AND unread=0", (tid,)).rowcount

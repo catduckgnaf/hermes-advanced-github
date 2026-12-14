@@ -470,7 +470,7 @@ def test_read_cleanup_runs_locally_after_mark_read_and_read_all_without_extra_gi
     assert {t["id"] for t in m.threads("all")} == {"2", "3"}
     assert {t["id"] for t in m.threads("unread")} == {"3"}
     # Only the single PATCH for marking thread 2 read; no DELETE or mutation for cleared thread 1.
-    assert [(method, path) for method, path in fake.calls if method in ("PATCH", "DELETE", "PUT")] == [
+    assert [(c[0], c[1]) for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == [
         ("PATCH", "/notifications/threads/2")]
 
     # Marking repo read updates last_read_at and trims read threads locally to max_items=1.
@@ -478,7 +478,7 @@ def test_read_cleanup_runs_locally_after_mark_read_and_read_all_without_extra_gi
     clock["now"] = now + 10
     assert m.read_all("o/r")["ok"]
     assert {t["id"] for t in m.threads("all")} == {"3"}
-    assert [(method, path) for method, path in fake.calls if method in ("PATCH", "DELETE", "PUT")] == [
+    assert [(c[0], c[1]) for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == [
         ("PUT", "/repos/o/r/notifications")]
 
 
