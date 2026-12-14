@@ -101,6 +101,51 @@ def agent_plan(body: PrRef) -> dict:
     return _service().agent_plan(body.repo, body.number)
 
 
+class RunStart(BaseModel):
+    action: str = Field(pattern="^(review|work)$")
+    repo: str = Field(min_length=3, max_length=140)
+    number: int = Field(ge=1, le=10_000_000)
+    account: Optional[str] = Field(default=None, max_length=40)
+    retry: bool = False
+
+
+class RunReport(BaseModel):
+    run: str = Field(min_length=3, max_length=40)
+    state: Optional[str] = Field(default=None, max_length=12)
+    detail: Optional[str] = Field(default=None, max_length=400)
+    profile: Optional[str] = Field(default=None, max_length=64)
+    session_id: Optional[str] = Field(default=None, max_length=160)
+    admission_id: Optional[str] = Field(default=None, max_length=160)
+
+
+class RunRef(BaseModel):
+    run: str = Field(min_length=3, max_length=40)
+
+
+# Review and Work on comments run detached. /run-start plans and opens one run per action, pull request and head;
+# the page sends the returned prompt through the gateway's session API and reports back with /run-report.
+# Nothing here posts to GitHub and no credential passes through.
+
+@router.post("/run-start")
+def run_start(body: RunStart) -> dict:
+    return _service().run_start(body.action, body.repo, body.number, body.account, body.retry)
+
+
+@router.get("/runs")
+def runs_active() -> dict:
+    return _service().run_active()
+
+
+@router.post("/run-report")
+def run_report(body: RunReport) -> dict:
+    return _service().run_report(body.run, body.state, body.detail, body.profile, body.session_id, body.admission_id)
+
+
+@router.post("/run-cancel")
+def run_cancel(body: RunRef) -> dict:
+    return _service().run_cancel(body.run)
+
+
 class MergeReq(BaseModel):
     repo: str = Field(min_length=3, max_length=140)
     number: int = Field(ge=1, le=10_000_000)
@@ -141,6 +186,11 @@ def auto_next() -> dict:
 @router.post("/auto-verify")
 def auto_verify(body: AutoKey) -> dict:
     return _service().auto_verify(body.key)
+
+
+@router.post("/auto-run")
+def auto_run(body: AutoKey) -> dict:
+    return _service().auto_run(body.key)
 
 
 @router.post("/auto-ack")

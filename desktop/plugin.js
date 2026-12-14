@@ -63,6 +63,7 @@ const CSS = `
 .agh-num{width:110px}
 .agh-save{display:flex;gap:8px;align-items:center}
 .agh-ok{font-size:12px;color:var(--ui-text-tertiary)}
+.agh-run{display:flex;flex-wrap:wrap;gap:6px;align-items:center;width:100%}
 .agh-gates{list-style:none;margin:8px 0 0;padding:0;font-size:12px;color:var(--ui-text-secondary);display:flex;flex-direction:column;gap:2px}
 `
 
@@ -93,7 +94,7 @@ function PrBadges({ pr }) {
   ]
 }
 
-function Thread({ ctx, t, act, busy, review }) {
+function Thread({ ctx, t, act, busy, review, runs }) {
   const send = action => act({ thread: t.id, action })
   const go = () => {
     open(ctx, t.url)
@@ -119,66 +120,234 @@ function Thread({ ctx, t, act, busy, review }) {
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
         onClick: () => send('mute'), children: 'Unsubscribe' })
     ] }),
-    t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review,
+    t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review, runs: runs?.[`${t.pr.repo}#${t.pr.number}`],
       pr: { repo: t.pr.repo, number: t.pr.number, author: t.pr.author, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos } })
   ] })
 }
 
-// Review and agent work for an open pull request. The backend only plans (which account, which session or
-// profile, what to say); this sends the prompt through the composer, as if typed, so nothing reaches GitHub
-// except through the agent that receives it.
+// Review and agent work for an open pull request. The backend plans (which account, which session or profile,
+// what to say) and keeps one run per action, pull request and head. This starts the run detached through the
+// gateway's session API (host.requestProfile): no chat opens, nothing navigates and the composer is never used.
+// The page and the chat you are in stay selected; the result opens only when you choose Open result.
+const POLL_RUN_MS = 4_000
+const CAPABILITY = 'durable-admission-v1'
+const driving = new Set()
+
+class Unsupported extends Error {}
+
+// The route to a profile's gateway, from the host's credential-free route list. Prefers this computer's own.
+async function routeFor(profile) {
+  if (typeof host.requestProfile !== 'function' || typeof host.profileRoutes !== 'function') {
+    throw new Unsupported('This version of Hermes cannot run work in the background.')
+  }
+  const routes = (await host.profileRoutes()) || []
+  const mine = routes.filter(r => r.targetProfile === profile || r.profile === profile)
+  const route = mine.find(r => r.mode === 'local') || mine[0]
+  if (!route) throw new Unsupported(`No connection to the ${profile} profile.`)
+  return route
+}
+
+// Keep the route's socket open across the session-scoped calls and for the life of the run: the gateway reaps a
+// session its pooled socket minted when that socket closes. A host without it just goes without.
+async function hold(route) {
+  try {
+    if (typeof host.retainProfile === 'function') return (await host.retainProfile(route)) || (() => {})
+  } catch { /* go without */ }
+  return () => {}
+}
+
+// Feature detection from the gateway's own capability list, never by trying and seeing.
+async function detach(route) {
+  let info
+  try {
+    info = await host.requestProfile(route, 'runtime.describe', {})
+  } catch {
+    throw new Unsupported('The gateway did not describe its capabilities, so nothing was started.')
+  }
+  if (!Array.isArray(info?.capabilities) || !info.capabilities.includes(CAPABILITY)) {
+    throw new Unsupported('This gateway cannot run work in the background (no durable admission), so nothing was started.')
+  }
+}
+
+const report = (ctx, run, body) => ctx.rest('/run-report', { method: 'POST', body: { run, ...body } })
+  .then(res => { queryClient.invalidateQueries({ queryKey: KEY }); return res }, () => null)
+
+// The session to submit to: the recorded one when the gateway can still use it, else a hidden session in the
+// fallback profile. Both stay in the background; the fallback is reported on the row.
+async function startOn(route, profile, run, prompt, session) {
+  const req = (r, method, params) => host.requestProfile(r, method, { profile, ...params })
+  let sid = session
+  if (sid) {
+    try {
+      await req(route, 'session.resume', { session_id: sid, omit_messages: true })
+    } catch {
+      return null
+    }
+  } else {
+    const made = await req(route, 'session.create', { request_id: run.request_id, source: 'tool', hidden: true,
+      title: `GitHub ${run.action === 'review' ? 'review' : 'work'} ${run.repo}#${run.number}` })
+    sid = made?.session_id
+    if (!sid) throw new Error('The gateway did not return a session.')
+  }
+  const sent = await req(route, 'prompt.submit', { session_id: sid, text: prompt, submission_id: run.submission_id })
+  if (!sent?.admission_id) throw new Error('The gateway did not accept the request.')
+  return { session_id: sid, admission_id: sent.admission_id }
+}
+
+// Receipt of one admission to the run states the page shows.
+function fromReceipt(rec, cancelRequested) {
+  if (rec?.status === 'queued') return ['queued', 'Waiting its turn.']
+  if (rec?.status === 'started') return ['running', 'Running.']
+  if (rec?.status === 'terminal') {
+    const o = String(rec.outcome || '')
+    if (o === 'completed') return ['completed', 'Finished.']
+    if (o === 'cancelled' || o === 'interrupted' || (cancelRequested && o !== 'failed')) return ['cancelled', 'Cancelled.']
+    return ['failed', o ? `The run ended: ${o}.` : 'The run failed.']
+  }
+  return ['failed', 'The gateway lost track of the run.']
+}
+
+async function follow(ctx, run, release) {
+  if (driving.has(run.id) || !run.admission_id || !run.session_id) {
+    release?.()
+    return
+  }
+  driving.add(run.id)
+  let free = release
+  try {
+    const route = await routeFor(run.profile)
+    free = free || await hold(route)
+    for (let n = 0; n < 3000; n++) {
+      const rec = await host.requestProfile(route, 'prompt.receipt', { session_id: run.session_id, admission_id: run.admission_id })
+      const [state, detail] = fromReceipt(rec, run.cancel_requested)
+      const now = await report(ctx, run.id, { state, detail })
+      if (state !== 'queued' && state !== 'running') return
+      if (now?.run && now.run.state !== state) return
+      await wait(ctx, POLL_RUN_MS)
+    }
+  } catch (err) {
+    await report(ctx, run.id, { state: 'failed', detail: `Lost contact with the run: ${err?.message || 'error'}` })
+  } finally {
+    driving.delete(run.id)
+    free?.()
+  }
+}
+
 const wait = (ctx, ms) => new Promise(resolve => { ctx.setTimeout(resolve, ms) })
 
-async function submitTo(ctx, address, prompt) {
-  for (let i = 0; i < 6; i++) {
-    if (host.composer.submit(address, prompt)) return true
-    await wait(ctx, 350 * (i + 1))
-  }
-  return false
-}
-
-async function freshChat(ctx, profile, prompt) {
-  host.newChat(profile)
-  await wait(ctx, 300)
-  if (await submitTo(ctx, 'new', prompt)) return true
-  // Could not send: leave the text in the draft for the user to send.
-  return (await host.composer.setDraft('new', prompt)) ? 'draft' : false
-}
-
-// Where a plan goes: the recorded session when there is one, else (or when it can no longer be opened) the
-// fallback profile in a fresh chat.
-async function dispatch(ctx, plan) {
-  const { target, prompt } = plan
-  if (target.type === 'session') {
-    try {
-      await host.openSession(target.session_id, { profile: target.profile })
-      if (await submitTo(ctx, target.session_id, prompt)) return { ok: true, where: 'session' }
-    } catch { /* the session is gone: use the fallback */ }
-    const out = await freshChat(ctx, plan.fallback.profile, prompt)
-    return { ok: !!out, where: 'fallback', draft: out === 'draft' }
-  }
-  const out = await freshChat(ctx, target.profile, prompt)
-  return { ok: !!out, where: 'profile', draft: out === 'draft' }
-}
-
-async function runPlan(ctx, path, body) {
-  let plan
+// Start one planned run in the background. Resolves to what the row and the caller need; never throws.
+async function launch(ctx, started) {
+  const { run, plan } = started
+  const target = plan.target
+  let release = null
   try {
-    plan = await ctx.rest(path, { method: 'POST', body })
+    const profile = target.profile
+    const route = await routeFor(profile)
+    await detach(route)
+    release = await hold(route)
+    let where = null
+    let note = ''
+    if (target.type === 'session') {
+      where = await startOn(route, profile, run, plan.prompt, target.session_id)
+      if (!where) note = ` That session could not be used in the background; sent to ${plan.fallback.profile}.`
+    }
+    let used = profile
+    if (!where) {
+      used = target.type === 'session' ? plan.fallback.profile : profile
+      if (used !== profile) {
+        const fb = await routeFor(used)
+        await detach(fb)
+        release?.()
+        release = await hold(fb)
+        where = await startOn(fb, used, run, plan.prompt, null)
+      } else {
+        where = await startOn(route, used, run, plan.prompt, null)
+      }
+    }
+    await report(ctx, run.id, { state: 'running', detail: `Sent to ${used}.${note}`, profile: used,
+      session_id: where.session_id, admission_id: where.admission_id })
+    const handoff = release
+    release = null
+    void follow(ctx, { ...run, profile: used, session_id: where.session_id, admission_id: where.admission_id }, handoff)
+    return { ok: true, note }
+  } catch (err) {
+    release?.()
+    const why = err instanceof Unsupported ? err.message : `Could not start: ${err?.message || 'the gateway refused'}`
+    await report(ctx, run.id, { state: 'failed', detail: why })
+    return { ok: false, why }
+  }
+}
+
+// Ask the backend to plan and open the run, then start it. A run already active or done for this head starts
+// nothing and says so. Retry opens a new run for the same head, only once the earlier one is over.
+async function startRun(ctx, action, base, extra = {}) {
+  let res
+  try {
+    res = await ctx.rest('/run-start', { method: 'POST', body: { action, ...base, ...extra } })
   } catch (err) {
     host.notifyError(err, 'Could not prepare that')
-    return false
+    return { ok: false }
   }
-  if (!plan || !plan.ok) {
-    host.notify({ kind: 'info', message: plan?.message || 'Nothing was sent.' })
-    return false
+  if (!res?.ok) {
+    host.notify({ kind: 'info', message: res?.message || 'Nothing was sent.' })
+    return { ok: false }
   }
-  const res = await dispatch(ctx, plan)
-  host.notify({ kind: res.ok ? 'info' : 'error',
-    message: !res.ok ? 'Could not open a chat to send that.'
-      : res.draft ? 'The text is in the composer: press Enter to send it.'
-      : res.where === 'fallback' ? `That session could not be opened; sent to ${plan.fallback.profile}.` : plan.message })
-  return res.ok
+  if (!res.started) {
+    host.notify({ kind: 'info', message: res.message })
+    queryClient.invalidateQueries({ queryKey: KEY })
+    return { ok: true, started: false }
+  }
+  queryClient.invalidateQueries({ queryKey: KEY })
+  const out = await launch(ctx, res)
+  host.notify({ kind: out.ok ? 'info' : 'error', message: out.ok ? `${res.message}${out.note || ''}` : out.why })
+  return { ok: out.ok, started: true }
+}
+
+// Stop a run. Before it reached the gateway the backend settles it; after, the gateway's own cancel does, and
+// the row says cancelled only when the gateway reports the run ended.
+async function cancelRun(ctx, run) {
+  let res
+  try {
+    res = await ctx.rest('/run-cancel', { method: 'POST', body: { run: run.id } })
+  } catch (err) {
+    host.notifyError(err, 'Could not cancel that')
+    return
+  }
+  queryClient.invalidateQueries({ queryKey: KEY })
+  const now = res?.run
+  if (!now || now.state === 'cancelled' || !now.admission_id) return
+  try {
+    const route = await routeFor(now.profile)
+    await host.requestProfile(route, 'prompt.cancel', { session_id: now.session_id, admission_id: now.admission_id })
+    void follow(ctx, now)
+  } catch (err) {
+    host.notify({ kind: 'error', message: `The run could not be stopped: ${err?.message || 'the gateway refused'}` })
+    await report(ctx, now.id, { detail: 'Cancel was requested but the gateway did not confirm it.' })
+  }
+}
+
+// Open the finished run's chat, only when the user asks.
+function openResult(run) {
+  void host.openSession(run.session_id, { profile: run.profile })
+}
+
+const RUN_LABEL = { queued: 'Queued', running: 'Running', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled' }
+const ACTION_LABEL = { review: 'Review', work: 'Work on comments' }
+
+// One nonintrusive status line for a run, with Cancel while it is going and Open result / Retry when it is over.
+function RunStatus({ ctx, run, retry }) {
+  if (!run) return null
+  const over = !run.active
+  return jsxs('div', { className: 'agh-run', 'data-state': run.state, children: [
+    jsx(Badge, { variant: { completed: 'success', failed: 'destructive', cancelled: 'muted' }[run.state] || 'warn', size: 'xs',
+      children: `${ACTION_LABEL[run.action]}: ${RUN_LABEL[run.state]}` }),
+    jsx('span', { className: 'agh-ok', children: run.detail }),
+    run.active && !run.cancel_requested && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => void cancelRun(ctx, run),
+      children: 'Cancel' }),
+    run.active && run.cancel_requested && jsx('span', { className: 'agh-ok', children: 'Cancelling' }),
+    over && run.session_id && jsx(Button, { size: 'sm', variant: 'outline', onClick: () => openResult(run), children: 'Open result' }),
+    over && run.state !== 'completed' && jsx(Button, { size: 'sm', variant: 'ghost', onClick: retry, children: 'Retry' })
+  ] })
 }
 
 // The accounts that may review this pull request: configured ones, minus whichever opened it.
@@ -197,7 +366,7 @@ function defaultReviewer(review, eligible) {
   return def && eligible.length ? eligible[0] : null
 }
 
-function PrActions({ ctx, pr, review }) {
+function PrActions({ ctx, pr, review, runs }) {
   // Review is one button. It uses this profile's default reviewer; with one eligible account that account; and
   // an account that opened the pull request is never offered. A small "As…" picker overrides it for this pull
   // request only. The server applies the same rule and stays the authority.
@@ -210,14 +379,15 @@ function PrActions({ ctx, pr, review }) {
   const asked = eligible.some(a => a.id === override) ? override : ''
   const target = asked || auto?.id || ''
   const base = { repo: pr.repo, number: pr.number }
-  const run = async (path, body, after) => {
+  const run = async (action, extra, after) => {
     setBusy(true)
     try {
-      if (await runPlan(ctx, path, body)) after?.()
+      if ((await startRun(ctx, action, base, extra)).ok) after?.()
     } finally {
       setBusy(false)
     }
   }
+  const mine = runs || {}
   // Merge: read the live gates first; the dialog opens only when they all hold, and the merge call carries the
   // exact head that was checked plus the confirmation.
   const startMerge = async () => {
@@ -242,20 +412,22 @@ function PrActions({ ctx, pr, review }) {
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   return jsxs('div', { className: 'agh-actions', children: [
-    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !eligible.length,
+    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !eligible.length || !!mine.review?.active,
       title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
         : target ? `Ask for one review as ${target}. Nothing is posted until the agent does it.` : 'Choose which account reviews',
-      onClick: () => (target ? run('/review-plan', { ...base, ...(asked ? { account: asked } : {}) }, () => setPicking(false))
+      onClick: () => (target ? run('review', asked ? { account: asked } : {}, () => setPicking(false))
         : setPicking(true)),
       children: target ? `Review as ${target}` : 'Review' }),
     eligible.length > 1 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, 'aria-expanded': picking,
       title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'As…' }),
-    pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
-      title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings',
-      onClick: () => run('/agent-plan', base), children: 'Work on comments' }),
+    pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy || !!mine.work?.active,
+      title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings, in the background',
+      onClick: () => run('work', {}), children: 'Work on comments' }),
     (pr.mine || pr.in_my_repos) && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
       title: 'Merge it, only when CI is green on its current head, it is approved and nothing is unresolved',
       onClick: startMerge, children: 'Merge' }),
+    mine.review && jsx(RunStatus, { ctx, run: mine.review, retry: () => run('review', { ...(asked ? { account: asked } : {}), retry: true }) }),
+    mine.work && jsx(RunStatus, { ctx, run: mine.work, retry: () => run('work', { retry: true }) }),
     picking && eligible.length > 1 && jsx(SegmentedControl, { value: target, onChange: id => { setOverride(id) },
       options: eligible.map(a => ({ id: a.id, label: a.id })) }),
     merge && jsx(ConfirmDialog, { open: true, destructive: true, onClose: () => setMerge(null), onConfirm: confirmMerge,
@@ -267,7 +439,7 @@ function PrActions({ ctx, pr, review }) {
   ] })
 }
 
-function PullRequest({ ctx, pr, review }) {
+function PullRequest({ ctx, pr, review, runs }) {
   const go = () => open(ctx, pr.url)
   return jsxs('article', { className: 'agh-row', 'data-unread': true, children: [
     jsxs('div', { className: 'agh-main', role: 'link', tabIndex: 0, title: pr.url, onClick: go,
@@ -279,7 +451,7 @@ function PullRequest({ ctx, pr, review }) {
             .filter(Boolean).join(' · ') })
         ] })
       ] }),
-    pr.state === 'open' && jsx(PrActions, { ctx, review, pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
+    pr.state === 'open' && jsx(PrActions, { ctx, review, runs: runs?.[`${pr.repo}#${pr.number}`], pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
   ] })
 }
 
@@ -310,7 +482,7 @@ function Inbox({ ctx, data, category, setCategory, view }) {
       description: category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
-      jsx(Thread, { ctx, t, review: data?.review, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
+      jsx(Thread, { ctx, t, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
   }
   return [jsx('div', { children: bar }, 'bar'), jsx('div', { children: body }, 'body')]
 }
@@ -556,6 +728,9 @@ export default {
         return
       }
       nav(res?.unread || 0)
+      for (const byPr of Object.values(res?.runs || {})) {
+        for (const r of Object.values(byPr)) if (r.active && r.admission_id) void follow(ctx, r)
+      }
       autoOn = !!res?.auto?.enabled
       const current = new Set((res?.threads || []).map(t => `${t.id}:${t.updated_at}`))
       if (seen) {
@@ -583,9 +758,12 @@ export default {
           // Confirm the head is still current right before sending; a moved head drops the send.
           const live = await ctx.rest('/auto-verify', { method: 'POST', body: { key: item.key } })
           if (!live?.ok || !live.current) continue
-          const res = await dispatch(ctx, item.plan)
-          await ctx.rest('/auto-ack', { method: 'POST', body: { key: item.key, ok: !!res.ok && !res.draft,
-            detail: res.ok ? (res.draft ? 'Left in the composer for you to send.' : `Sent (${res.where}).`) : 'Could not open a chat.' } })
+          // Same background path as the buttons: one run per action, pull request and head.
+          const opened = await ctx.rest('/auto-run', { method: 'POST', body: { key: item.key } })
+          if (!opened?.ok) continue
+          const res = opened.started ? await launch(ctx, { run: opened.run, plan: item.plan }) : { ok: true, note: '' }
+          await ctx.rest('/auto-ack', { method: 'POST', body: { key: item.key, ok: !!res.ok,
+            detail: res.ok ? (opened.started ? 'Started in the background.' : 'Already running for this commit.') : (res.why || 'Could not start.') } })
         }
       } catch { /* the next pass tries again */ } finally { sending = false }
     }

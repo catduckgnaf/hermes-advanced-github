@@ -610,9 +610,9 @@ def test_status_names_the_runner_and_what_each_pull_request_is_waiting_on(tmp_pa
 
 def test_the_page_only_sends_what_the_backend_handed_it_and_says_how_it_went():
     js = (ROOT / "desktop" / "plugin.js").read_text()
-    assert js.count("'/auto-next'") == 1 and js.count("'/auto-ack'") == 1
+    assert js.count("'/auto-next'") == 1 and js.count("'/auto-ack'") == 1 and js.count("'/auto-run'") == 1
     send = js[js.index("const autoSends"):js.index("ctx.setInterval(() => { if (autoOn)")]
-    assert "dispatch(ctx, item.plan)" in send and "key: item.key" in send and "if (sending) return" in send
+    assert "launch(ctx, { run: opened.run, plan: item.plan })" in send and "dispatch(" not in send and "key: item.key" in send and "if (sending) return" in send
     assert "'/merge'" not in send and "merge" not in send.lower()    # the page never merges on its own
     assert "function AutoStatus" in js and "auto.error" in js
 

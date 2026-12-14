@@ -67,7 +67,8 @@ class FakeGitHub:
         m = re.match(r"^/repos/([^/]+/[^/]+)/pulls/(\d+)$", path)
         if method == "GET" and m:
             state = self.live.get(f"{m.group(1)}#{m.group(2)}", "open")
-            return (200, {}, json.dumps({"state": state}).encode()) if state else (200, {}, b"{}")
+            head = getattr(self, "heads", {}).get(f"{m.group(1)}#{m.group(2)}", "a" * 40)
+            return (200, {}, json.dumps({"state": state, "head": {"sha": head}}).encode()) if state else (200, {}, b"{}")
         return 204, {}, b""
 
 
