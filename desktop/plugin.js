@@ -53,6 +53,7 @@ const CSS = `
 .agh-row-title{font-size:13px;font-weight:600;line-height:18px;margin:0;overflow-wrap:anywhere}
 .agh-meta{font-size:11px;color:var(--ui-text-tertiary);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .agh-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px}
+.agh-review-button{min-height:44px;padding-inline:14px;font-size:13px;font-weight:600}
 .agh-note{font-size:12px;line-height:18px;color:var(--ui-text-secondary);padding:8px 12px;border-radius:8px;background:var(--ui-bg-secondary)}
 .agh-foot{font-size:11px;color:var(--ui-text-quaternary)}
 .agh-settings{display:flex;flex-direction:column;gap:10px;max-width:560px;padding:4px 0}
@@ -242,7 +243,7 @@ function PrActions({ ctx, pr, review }) {
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   return jsxs('div', { className: 'agh-actions', children: [
-    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !eligible.length,
+    jsx(Button, { size: 'sm', className: 'agh-review-button', variant: 'outline', disabled: busy || !eligible.length,
       title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
         : target ? `Ask for one review as ${target}. Nothing is posted until the agent does it.` : 'Choose which account reviews',
       onClick: () => (target ? run('/review-plan', { ...base, ...(asked ? { account: asked } : {}) }, () => setPicking(false))
