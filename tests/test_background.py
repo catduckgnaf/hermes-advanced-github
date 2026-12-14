@@ -408,7 +408,7 @@ for (const [name, fail] of [['createFails', { 'session.create': 'quota' }], ['su
 let seq = 0
 const follow = async (receipts, extra = {}) => {
   reset({ receipts }); hang = false
-  await __t.follow(ctx(), run({ session_id: 's', admission_id: 'adm-1', profile: 'coding', ...extra }))
+  await __t.follow(ctx(), run({ id: `f${++seq}`, session_id: 's', admission_id: 'adm-1', profile: 'coding', ...extra }))
   hang = true
   return reports().map(r => [r.state, r.detail])
 }
