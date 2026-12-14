@@ -291,6 +291,12 @@ def test_an_automatic_send_shares_the_run_with_the_button(env, tmp_path):
     assert manual["started"]
     shared = service.auto_run(key, led, runs)
     assert shared["ok"] and not shared["started"] and shared["run"]["id"] == manual["run"]["id"]
+    # A failed or cancelled earlier run for the same head starts nothing, so it is not a success.
+    service.run_report(manual["run"]["id"], "failed", "Gateway refused.", runs=runs)
+    again = service.auto_run(key, led, runs)
+    assert not again["ok"] and again["retry"] is True and not again["started"]
+    js = (ROOT / "desktop" / "plugin.js").read_text()
+    assert "opened?.retry" in js and "ok: false, detail: 'The earlier run did not finish" in js
 
 
 # --------------------------------------------------------------------------- wiring

@@ -511,6 +511,11 @@ def auto_run(key: Any, ledger: Any = None, runs: Optional[runbook.Runs] = None) 
     if how == "error" or not rec:
         return {"ok": False, "message": "The run record could not be written, so nothing was started."}
     broadcast() if how == "started" else None
+    if how == "retry":
+        # The last run for this head failed or was cancelled: nothing was started, so the send must not be settled
+        # as sent. The page acknowledges it as failed and the ledger applies its own retry policy.
+        return {"ok": False, "started": False, "retry": True, "run": runbook.public(rec),
+                "message": "The earlier run for this commit did not finish, so nothing was started."}
     return {"ok": True, "started": how == "started", "run": runbook.public(rec)}
 
 
