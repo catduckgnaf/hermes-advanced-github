@@ -330,6 +330,21 @@ function PullRequests({ ctx, data }) {
   ]) })
 }
 
+// What the automation did, is waiting on, or skipped, per pull request and head. Read only; it is the page's
+// answer to "why did nothing happen", so it never depends on a notification.
+const STEP = { review: 'Review (scheduled)', 'own-review': 'Review', work: 'Work on comments', merge: 'Merge' }
+function AutoStatus({ auto }) {
+  const rows = (auto.rows || []).slice(0, 12)
+  return jsxs('div', { className: 'agh-note', children: [
+    jsx('div', { className: 'agh-group', children: 'Automation' }),
+    ...(auto.repos || []).map(r => jsx('div', { key: r.repo, children:
+      `${r.repo}: ${r.active.map(s => STEP[s]).join(', ') || 'paused'}${r.review_runner ? ` · review runner: ${r.review_runner}` : ''}` })),
+    auto.error && jsx('div', { children: `Last pass: ${auto.error}` }),
+    ...rows.map((x, i) => jsx('div', { key: i, className: 'agh-ok', children:
+      `${x.repo}#${x.number} @${x.head} · ${STEP[x.step] || x.step}: ${x.state}${x.detail ? ` · ${x.detail}` : ''}` }))
+  ] })
+}
+
 function GitHubPage({ ctx }) {
   const [category, setCategory] = useState(() => {
     const saved = ctx.storage.get('category', 'all')
@@ -376,6 +391,7 @@ function GitHubPage({ ctx }) {
   } else {
     body = jsx(Inbox, { ctx, data, category, setCategory: keep(setCategory, 'category'), view })
   }
+  const automation = data?.auto?.enabled && jsx(AutoStatus, { auto: data.auto })
   const note = data?.error && jsx('div', { className: 'agh-note', children: `Last poll failed: ${data.error}` })
   const foot = data && jsx('div', { className: 'agh-foot', children:
     `GitHub has no webhook for notifications, so the gateway checks every ${data.interval}s or so. ` +
@@ -385,7 +401,7 @@ function GitHubPage({ ctx }) {
     return jsx('div', { className: 'agh', children: jsx('div', { className: 'agh-inner', children:
       jsx(SettingsForm, { ctx, onClose: () => setScreen('main') }) }) })
   }
-  return jsx('div', { className: 'agh', children: jsxs('div', { className: 'agh-inner', children: [head, note, body, foot] }) })
+  return jsx('div', { className: 'agh', children: jsxs('div', { className: 'agh-inner', children: [head, note, automation, body, foot] }) })
 }
 
 const SETTINGS_KEY = [ID, 'settings']
@@ -531,6 +547,7 @@ export default {
     // The watcher: unread count and pop-ups for threads it has not seen before. The first pass only records
     // what is there, so opening the app never replays old notifications.
     let seen = null
+    let autoOn = false
     const watch = async () => {
       let res
       try {
@@ -539,6 +556,7 @@ export default {
         return
       }
       nav(res?.unread || 0)
+      autoOn = !!res?.auto?.enabled
       const current = new Set((res?.threads || []).map(t => `${t.id}:${t.updated_at}`))
       if (seen) {
         const mode = $popups.get()
@@ -554,6 +572,24 @@ export default {
       seen = current
     }
     void watch()
+    // Automation sends (opt-in): claimed one at a time on the backend, so two windows never send the same one.
+    let sending = false
+    const autoSends = async () => {
+      if (sending) return
+      sending = true
+      try {
+        const next = await ctx.rest('/auto-next', { method: 'POST', body: {} })
+        for (const item of next?.plans || []) {
+          // Confirm the head is still current right before sending; a moved head drops the send.
+          const live = await ctx.rest('/auto-verify', { method: 'POST', body: { key: item.key } })
+          if (!live?.ok || !live.current) continue
+          const res = await dispatch(ctx, item.plan)
+          await ctx.rest('/auto-ack', { method: 'POST', body: { key: item.key, ok: !!res.ok && !res.draft,
+            detail: res.ok ? (res.draft ? 'Left in the composer for you to send.' : `Sent (${res.where}).`) : 'Could not open a chat.' } })
+        }
+      } catch { /* the next pass tries again */ } finally { sending = false }
+    }
+    ctx.setInterval(() => { if (autoOn) void autoSends() }, WATCH_MS)
     ctx.setInterval(watch, WATCH_MS)
     ctx.onEvent(EVENT, () => {
       queryClient.invalidateQueries({ queryKey: KEY })

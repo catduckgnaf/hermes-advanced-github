@@ -3,9 +3,11 @@ renders a page: GitHub errors become ``{"ok": False, "message": ...}`` or the ``
 from __future__ import annotations
 
 import logging
+import re
+import time
 from typing import Any, Optional
 
-from . import core
+from . import auto, core
 
 log = logging.getLogger("advanced-github")
 
@@ -47,7 +49,7 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
         category = category if category in core.CATEGORIES else "all"
         return {**m.counts(), **m.status(), "view": view, "category": category,
                 "categories": [{"id": k, "label": v} for k, v in core.CATEGORIES.items()],
-                "review": _accounts(m),
+                "review": _accounts(m), "auto": auto.status(m),
                 "threads": m.threads("all" if view == "all" else "unread", category),
                 "pull_requests": m.pull_requests()}
     finally:
@@ -90,7 +92,9 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
 LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
           "shared_mirror": "Share one mirror across profiles", "review_account": "Default reviewer login", "review_accounts": "More reviewer logins",
           "review_profile": "Profile that runs reviews", "fallback_profile": "Profile for pull requests Hermes did not open",
-          "merge_method": "Merge method"}
+          "merge_method": "Merge method", "auto_repos": "Automation: repositories and steps",
+          "auto_paused": "Automation: paused", "auto_work_rounds": "Automation: most rounds of work per pull request",
+          "auto_review_released": "Automation: repositories whose scheduled review is switched off"}
 
 
 # --------------------------------------------------------------------------- review and agent work
@@ -350,12 +354,83 @@ def settings_view() -> dict:
 
 
 def tick(mirror: Optional[core.Mirror] = None, **_: Any) -> None:
-    """Gateway hook: poll when due. ``mirror`` is built by the caller in the hook's profile scope, so a worker
+    """Gateway hook: poll when due, then run the opted-in repositories' automation (its merge step; review and work
+    are queued for the page). ``mirror`` is built by the caller in the hook's profile scope, so a worker
     thread never reads another profile's config or token. Never raises."""
     try:
         refresh(mirror=mirror)
+        if mirror is not None:
+            auto_pass(mirror=mirror)
     except Exception as exc:
         log.debug("advanced-github poll failed: %s", exc)
     finally:
         if mirror is not None:
             mirror.close()
+
+
+# --------------------------------------------------------------------------- optional per repository automation
+#
+# Off until a repository is listed in ``auto_repos``. The logic and its rules are in ``auto.py``; this is the thin
+# layer the hook, the CLI and the page call. Never raises to a caller that renders a page.
+
+ACK_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d{1,9}@[0-9a-f]{40}:(?:own-review|work)$")
+
+
+def auto_pass(mirror: Optional[core.Mirror] = None, force: bool = False, ledger: Any = None, origins: Any = None) -> dict:
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        try:
+            return auto.run_pass(m, ledger, origins, force=force)
+        except core.GitHubError as exc:
+            return {"ok": False, "ran": False, "merged": [], "queued": [], "errors": [str(exc)]}
+    finally:
+        if own:
+            m.close()
+
+
+def auto_status(mirror: Optional[core.Mirror] = None, ledger: Any = None) -> dict:
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        return auto.status(m, ledger)
+    finally:
+        if own:
+            m.close()
+
+
+def auto_next(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None) -> dict:
+    """The sends the page should make now (each claimed for this caller only)."""
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        return auto.next_plans(m, ledger, origins)
+    except Exception as exc:
+        return {"ok": False, "plans": [], "message": str(exc)[:200]}
+    finally:
+        if own:
+            m.close()
+
+
+def auto_verify(key: Any, mirror: Optional[core.Mirror] = None, ledger: Any = None) -> dict:
+    """The page asks, just before sending a claimed plan, whether its head is still the pull request's head. Anything
+    but a confirmed yes means do not send (a moved head also settles the send as skipped)."""
+    if not isinstance(key, str) or not ACK_KEY_RE.match(key):
+        return {"ok": False, "current": False, "message": "Not an automation key."}
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        return {"ok": True, "current": auto.verify_claimed(m, key, ledger)}
+    except Exception as exc:
+        return {"ok": False, "current": False, "message": str(exc)[:200]}
+    finally:
+        if own:
+            m.close()
+
+
+def auto_ack(key: Any, ok: Any, detail: Any = "", ledger: Any = None) -> dict:
+    """The page says how a claimed send went. Only a key it was handed (a claimed row) can be settled."""
+    if not isinstance(key, str) or not ACK_KEY_RE.match(key):
+        return {"ok": False, "message": "Not an automation key."}
+    done = (ledger or auto.Ledger()).ack(key, ok is True, str(detail or ""), time.time())
+    return {"ok": done, "message": "" if done else "That send is not waiting for an answer."}

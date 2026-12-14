@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Optional per repository automation** (issue #7), off by default and enabled per repository in `auto_repos`: automatic review (`review` watches the existing scheduled review, which stays the only reviewer; `own-review` makes this plugin the runner only for repositories in `auto_review_released`), automatic Work on comments (origin session, falling back to `fallback_profile`, stops after `auto_work_rounds`) and gated automatic merge. A repeat tick, restart, double click or overlapping run never acts twice on one repository, pull request and head; a new head starts a fresh cycle. No second cron, timer or reviewer, no admin or GitHub auto merge. Each step can be paused per repository with `auto_paused`. New settings: `auto_repos`, `auto_paused`, `auto_review_released`, `auto_work_rounds`. New files: none; `origins.db` gains one ledger table. New routes: `/auto-next`, `/auto-verify`, `/auto-ack`. Every open pull request of a listed repository is read (paged, up to 1,000; beyond that it is reported on the page, never skipped quietly), and a queued review or work send is checked against the live head when handed over and again just before the page sends it, so a send for a head that moved is dropped.
+- The merge gate (button and automatic) now also needs an approval on the exact head from someone other than the author.
+
 ## 0.1.3
 
 - **Configurable reviewer identity.** Review is one button that uses this profile's default reviewer (`review_account`, empty by default), the only available account automatically, or another chosen per pull request under **As…**. New `review_accounts` setting for more logins. Choices come only from settings and the token's own login; the account that opened the pull request is never offered, and review is explained as unavailable when no account is eligible. This replaces the built-in `duckcatgnaf` default: set `review_account: duckcatgnaf` to keep it.
