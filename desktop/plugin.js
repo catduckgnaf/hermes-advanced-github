@@ -89,7 +89,7 @@ function PrBadges({ pr }) {
   return [
     pr.state === 'merged' && jsx(Badge, { variant: 'muted', size: 'xs', children: 'Merged' }, 'state'),
     pr.state === 'closed' && jsx(Badge, { variant: 'muted', size: 'xs', children: 'Closed' }, 'state'),
-    pr.draft && jsx(Badge, { variant: 'muted', size: 'xs', children: 'Draft' }, 'draft'),
+    Boolean(pr.draft) && jsx(Badge, { variant: 'muted', size: 'xs', children: 'Draft' }, 'draft'),
     pr.state === 'open' && ci && jsx(Badge, { variant: ci[0], size: 'xs', children: ci[1] }, 'ci'),
     pr.state === 'open' && review && jsx(Badge, { variant: review[0], size: 'xs', children: review[1] }, 'review')
   ]
@@ -466,7 +466,7 @@ function defaultReviewer(review, eligible) {
 
 function PrActions({ ctx, pr, review, runs }) {
   // Review is one button. It uses this profile's default reviewer; with one eligible account that account; and
-  // an account that opened the pull request is never offered. A small "As…" picker overrides it for this pull
+  // an account that opened the pull request is never offered. A "Review as…" picker overrides it for this pull
   // request only. The server applies the same rule and stays the authority.
   const eligible = reviewChoices(review, pr.author)
   const [picking, setPicking] = useState(false)
@@ -517,7 +517,7 @@ function PrActions({ ctx, pr, review, runs }) {
         : setPicking(true)),
       children: target ? `Review as ${target}` : 'Review' }),
     eligible.length > 1 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, 'aria-expanded': picking,
-      title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'As…' }),
+      title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'Review as…' }),
     pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy || !!mine.work?.active,
       title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings, in the background',
       onClick: () => run('work', {}), children: 'Work on comments' }),
@@ -753,6 +753,7 @@ function SettingsForm({ ctx, onClose }) {
     jsx('p', { className: 'agh-ok', children: `${INBOX_NOTE[inbox] || INBOX_NOTE.unknown} With these choices GitHub pop-ups are ` +
       `${draft.popups === 'off' || suppressedByInbox(draft.inboxPopups, inbox) ? 'not shown' : 'shown'}.` }),
     jsx('h3', { children: 'Account and polling (this profile)' }),
+    jsx('p', { children: "These settings and the GitHub token belong to this Hermes profile and are shown read-only here. Use Edit in Settings to update them in Hermes' plugin form." }),
     query.isError || (data && !data.ok)
       ? jsx('p', { children: data?.message || 'Settings unavailable: the backend did not answer for this profile.' })
       : !data ? jsx(GlyphSpinner, { ariaLabel: 'Loading settings' })
@@ -761,7 +762,7 @@ function SettingsForm({ ctx, onClose }) {
           "It is set in Hermes' own form, as a secret.", action: jsx(Badge, { children: data.token_set ? 'Set' : 'Missing' }) }),
         ...data.fields.map(f => jsx(ListRow, { key: f.key, title: f.label, action: jsx('span', { className: 'agh-ok', children: show(f.value) }) }))
       ] }),
-    onClose && jsx(Button, { size: 'sm', variant: 'outline', disabled: dirty,
+    jsx(Button, { size: 'sm', variant: 'outline', disabled: dirty,
       title: dirty ? 'Save or cancel your changes first' : "Set the token and the profile's settings in Hermes' own form",
       onClick: () => host.navigate(pluginSettingsHref(ID)), children: 'Edit in Settings' }),
     jsxs('div', { className: 'agh-save', children: [

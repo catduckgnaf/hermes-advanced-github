@@ -89,6 +89,17 @@ segs(tree)[0].props.onChange('everything'); segs(tree)[1].props.onChange('suppre
 button(tree, 'Save').props.onClick(); tree = render()
 out.saved = { closed: closed.length, storedPopups: store.get('popups'), storedInbox: store.get('inboxPopups'), toasts: host.notified.length,
   shown: [segs(tree)[0].props.value, segs(tree)[1].props.value], saveDisabled: !!button(tree, 'Save').props.disabled }
+// Settings page rendered under Hermes Settings (no onClose) still offers Edit in Settings -> pluginSettingsHref.
+host.navigated = []
+idx = 0
+const standalone = __t.SettingsForm({ ctx: form })
+const editBtn = button(standalone, 'Edit in Settings')
+if (editBtn) editBtn.props.onClick()
+out.standaloneEdit = { present: !!editBtn, backPresent: !!button(standalone, 'Back'), navigated: host.navigated }
+// Non-draft PR with numeric 0 must not leak a literal 0 child into PrBadges.
+out.badgesNumericDraft = __t.PrBadges({ pr: { state: 'open', draft: 0, ci: 'success', review: '' } })
+  .filter(x => x !== false && x !== null && x !== undefined)
+  .map(x => (typeof x === 'object' ? x.props?.children : x))
 console.log(JSON.stringify(out))
 """
 
@@ -107,7 +118,7 @@ def _run(tmp_path):
         elif n == "useQuery":
             lines.append("export const useQuery = () => ({ data: { ok: true, token_set: true, fields: [{ key: 'poll_seconds', label: 'Poll', value: 60 }] } })")
         elif n == "host":
-            lines.append("export const host = { navigate() {}, notified: [], notify(m) { host.notified.push(m) }, notifyError() {} }")
+            lines.append("export const host = { navigated: [], navigate(p) { host.navigated.push(p) }, notified: [], notify(m) { host.notified.push(m) }, notifyError() {} }")
         elif n == "queryClient":
             lines.append("export const queryClient = { invalidateQueries() {} }")
         elif n == "pluginSettingsHref":
@@ -120,7 +131,7 @@ def _run(tmp_path):
     source = (SRC.replace("'@hermes/plugin-sdk'", "'./sdk.mjs'").replace("from 'react'", "from './react.mjs'")
               .replace("'react/jsx-runtime'", "'./jsx.mjs'"))
     source += ("\nimport * as __sdk from './sdk.mjs'\nexport const __t = { readSettings, settingsDirty, saveSettings, inboxState, suppressedByInbox, "
-               "popupFor, SettingsForm, Button: __sdk.Button, SegmentedControl: __sdk.SegmentedControl, ConfirmDialog: __sdk.ConfirmDialog }\n")
+               "popupFor, PrBadges, SettingsForm, Button: __sdk.Button, SegmentedControl: __sdk.SegmentedControl, ConfirmDialog: __sdk.ConfirmDialog }\n")
     (tmp_path / "plugin.mjs").write_text("globalThis.document = { createElement: () => ({ remove() {} }), head: { append() {} } }\n" + source)
     (tmp_path / "run.mjs").write_text(HARNESS)
     done = subprocess.run(["node", "run.mjs"], cwd=tmp_path, text=True, capture_output=True, timeout=60)
@@ -208,3 +219,9 @@ def test_token_and_profile_settings_are_not_edited_in_the_form():
     for field in ("<input", "type: 'password'", "Textarea", "Input,", "jsx(Input"):
         assert field not in form
     assert "ctx.rest('/settings')" in form  # read only: the form never POSTs the profile's settings or the token
+
+
+@needs_node
+def test_standalone_settings_page_links_to_hermes_plugin_form_and_pr_badges_ignore_numeric_zero(run):
+    assert run["standaloneEdit"] == {"present": True, "backPresent": False, "navigated": ["/settings?plugin=advanced-github"]}
+    assert run["badgesNumericDraft"] == ["CI passing"]

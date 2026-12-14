@@ -719,6 +719,6 @@ def test_choices_come_only_from_settings_and_the_token_login_and_carry_no_creden
 def test_the_review_button_picks_its_account_the_same_way_as_the_server():
     js = (ROOT / "desktop" / "plugin.js").read_text()
     assert "function reviewChoices" in js and "function defaultReviewer" in js
-    assert "'As…'" in js and "...(asked ? { account: asked } : {})" in js  # the override is sent only when chosen
+    assert "'Review as…'" in js and "'As…'" not in js and "...(asked ? { account: asked } : {})" in js  # the override is sent only when chosen
     assert "localStorage" not in js and "sessionStorage" not in js          # nothing about accounts kept in the browser
     assert "ctx.storage" not in js.split("function PrActions")[1].split("function PullRequest")[0]

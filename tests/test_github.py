@@ -349,3 +349,149 @@ def test_ignored_repository_names_are_normalized_and_empty_by_default():
     assert core.DEFAULTS["ignored_repositories"] == ""
     assert core.ignored_repositories({"ignored_repositories": "Other/Repo, catduck/hidden other/repo"}) == {
         "other/repo", "catduck/hidden"}
+
+
+def _iso(ts):
+    import datetime
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_read_cleanup_defaults_off_and_validates_values():
+    assert core.DEFAULTS["read_cleanup_max_age_days"] == 0
+    assert core.DEFAULTS["read_cleanup_max_items"] == 0
+    assert core.read_cleanup_config(core.DEFAULTS) == (0, 0)
+    assert core.read_cleanup_config({"read_cleanup_max_age_days": -5, "read_cleanup_max_items": "bad"}) == (0, 0)
+    assert core.read_cleanup_config({"read_cleanup_max_age_days": True, "read_cleanup_max_items": 2.5}) == (0, 0)
+    assert core.read_cleanup_config({"read_cleanup_max_age_days": "14", "read_cleanup_max_items": 25}) == (14, 25)
+    from pathlib import Path
+    manifest = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text()
+    for key in ("read_cleanup_max_age_days", "read_cleanup_max_items"):
+        assert re.search(rf"{key}:\n(?:    .*\n)*?    default: 0\n", manifest), key
+
+
+def test_read_cleanup_disabled_keeps_all_read_and_unread_items(gh):
+    fake, m, clock = gh
+    now = clock["now"]
+    fake.notes = [
+        note(1, "o/r", "Issue", "Very old read", unread=False, updated=_iso(now - 90 * 86400)),
+        note(2, "o/r", "Issue", "Old read", unread=False, updated=_iso(now - 30 * 86400)),
+        note(3, "o/r", "Issue", "Old unread", unread=True, updated=_iso(now - 90 * 86400)),
+    ]
+    m.poll()
+    assert {t["id"] for t in m.threads("all")} == {"1", "2", "3"}
+    assert m.cleanup_read_threads() == 0
+    assert [c for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == []
+
+
+def test_read_cleanup_by_age_preserves_unread_and_makes_no_github_mutations(gh):
+    fake, m, clock = gh
+    now = clock["now"]
+    m.conf["read_cleanup_max_age_days"] = 7
+    recently_read = note(4, "o/r", "Issue", "Old updated but just read", unread=False, updated=_iso(now - 20 * 86400))
+    recently_read["last_read_at"] = _iso(now - 2 * 86400)
+    fake.notes = [
+        note(1, "o/r", "Issue", "Expired read", unread=False, updated=_iso(now - 10 * 86400)),
+        note(2, "o/r", "Issue", "Almost expired read", unread=False, updated=_iso(now - 7 * 86400 + 60)),
+        note(3, "o/r", "Issue", "Ancient unread", unread=True, updated=_iso(now - 60 * 86400)),
+        recently_read,
+    ]
+    assert m.poll() == "changed"
+    assert {t["id"] for t in m.threads("all")} == {"2", "3", "4"}
+    assert {t["id"] for t in m.threads("unread")} == {"3"}
+    assert [c for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == []
+
+    # On a conditional 304 Not Modified poll (< FULL_EVERY), advancing time clears read items that aged out.
+    fake.not_modified = True
+    clock["now"] = now + 120  # >= poll interval (90s), < FULL_EVERY (600s); id 2 is now > 7 days old
+    assert m.poll() == "changed"
+    assert {t["id"] for t in m.threads("all")} == {"3", "4"}
+    assert {t["id"] for t in m.threads("unread")} == {"3"}
+    assert [c for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == []
+
+
+def test_read_cleanup_by_count_keeps_newest_read_and_preserves_unread(gh):
+    fake, m, clock = gh
+    now = clock["now"]
+    m.conf["read_cleanup_max_items"] = 2
+    m.conf["ignored_repositories"] = "hidden/repo"
+    fake.notes = [
+        note(1, "o/r", "Issue", "Read oldest", unread=False, updated=_iso(now - 400)),
+        note(2, "o/r", "Issue", "Read second oldest", unread=False, updated=_iso(now - 300)),
+        note(3, "o/r", "Issue", "Read second newest", unread=False, updated=_iso(now - 200)),
+        note(4, "o/r", "Issue", "Read newest", unread=False, updated=_iso(now - 100)),
+        note(5, "o/r", "Issue", "Unread oldest", unread=True, updated=_iso(now - 500)),
+        note(6, "o/r", "Issue", "Unread newer", unread=True, updated=_iso(now - 50)),
+        note(7, "hidden/repo", "Issue", "Ignored newest read", unread=False, updated=_iso(now - 10)),
+    ]
+    m.poll()
+    assert {t["id"] for t in m.threads("all")} == {"3", "4", "5", "6"}
+    assert {t["id"] for t in m.threads("unread")} == {"5", "6"}
+    assert [c for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == []
+
+
+def test_read_cleanup_with_both_limits_clears_when_either_limit_is_exceeded(gh):
+    fake, m, clock = gh
+    now = clock["now"]
+    m.conf["read_cleanup_max_age_days"] = 7
+    m.conf["read_cleanup_max_items"] = 2
+    fake.notes = [
+        note(1, "o/r", "Issue", "Recent 1", unread=False, updated=_iso(now - 1 * 86400)),
+        note(2, "o/r", "Issue", "Recent 2", unread=False, updated=_iso(now - 2 * 86400)),
+        note(3, "o/r", "Issue", "Recent 3 (exceeds count)", unread=False, updated=_iso(now - 3 * 86400)),
+        note(4, "o/r", "Issue", "Old read (exceeds age)", unread=False, updated=_iso(now - 10 * 86400)),
+        note(5, "o/r", "Issue", "Old unread", unread=True, updated=_iso(now - 30 * 86400)),
+    ]
+    m.poll()
+    assert {t["id"] for t in m.threads("all")} == {"1", "2", "5"}
+    # Also verify age clears an item even when total read items are within the count limit.
+    m.conf["read_cleanup_max_items"] = 5
+    fake.notes = [
+        note(10, "o/r", "Issue", "Within both", unread=False, updated=_iso(now - 1 * 86400)),
+        note(11, "o/r", "Issue", "Within count, exceeds age", unread=False, updated=_iso(now - 10 * 86400)),
+        note(12, "o/r", "Issue", "Old unread", unread=True, updated=_iso(now - 30 * 86400)),
+    ]
+    m.poll(force=True)
+    assert {t["id"] for t in m.threads("all")} == {"10", "12"}
+    assert [c for c in fake.calls if c[0] in ("PATCH", "DELETE", "PUT")] == []
+
+
+def test_read_cleanup_runs_locally_after_mark_read_and_read_all_without_extra_github_calls(gh):
+    fake, m, clock = gh
+    now = clock["now"]
+    m.conf["read_cleanup_max_items"] = 1
+    fake.notes = [
+        note(1, "o/r", "Issue", "Existing read", unread=False, updated=_iso(now - 200)),
+        note(2, "o/r", "Issue", "Unread to read", unread=True, updated=_iso(now - 100)),
+        note(3, "o/r", "Issue", "Still unread", unread=True, updated=_iso(now - 50)),
+    ]
+    m.poll()
+    fake.calls.clear()
+    assert m.act("2", "read")["ok"]
+    assert {t["id"] for t in m.threads("all")} == {"2", "3"}
+    assert {t["id"] for t in m.threads("unread")} == {"3"}
+    # Only the single PATCH for marking thread 2 read; no DELETE or mutation for cleared thread 1.
+    assert [(method, path) for method, path in fake.calls if method in ("PATCH", "DELETE", "PUT")] == [
+        ("PATCH", "/notifications/threads/2")]
+
+    # Marking repo read updates last_read_at and trims read threads locally to max_items=1.
+    fake.calls.clear()
+    clock["now"] = now + 10
+    assert m.read_all("o/r")["ok"]
+    assert {t["id"] for t in m.threads("all")} == {"3"}
+    assert [(method, path) for method, path in fake.calls if method in ("PATCH", "DELETE", "PUT")] == [
+        ("PUT", "/repos/o/r/notifications")]
+
+
+def test_thread_pr_draft_is_boolean(gh):
+    fake, m, _ = gh
+    fake.notes = [
+        note(1, "o/r", "PullRequest", "Ready PR", number=10),
+        note(2, "o/r", "PullRequest", "Draft PR", number=11),
+    ]
+    ready = pr_node("o/r", 10, "Ready PR", ci="SUCCESS")
+    draft = {**pr_node("o/r", 11, "Draft PR", ci="PENDING"), "isDraft": True}
+    fake.prs = {"o/r#10": ready, "o/r#11": draft}
+    m.poll()
+    by_id = {t["id"]: t for t in m.threads("all")}
+    assert by_id["1"]["pr"]["draft"] is False
+    assert by_id["2"]["pr"]["draft"] is True

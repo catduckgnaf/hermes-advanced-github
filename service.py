@@ -47,6 +47,8 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
     m = mirror or core.Mirror()
     try:
         refresh(mirror=m)
+        if m.cleanup_read_threads():
+            broadcast()
         category = category if category in core.CATEGORIES else "all"
         return {**m.counts(), **m.status(), "view": view, "category": category,
                 "categories": [{"id": k, "label": v} for k, v in core.CATEGORIES.items()],
@@ -92,6 +94,8 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
 
 LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
           "shared_mirror": "Share one mirror across profiles", "ignored_repositories": "Ignored repositories",
+          "read_cleanup_max_age_days": "Auto-clear read items older than (days, 0 = off)",
+          "read_cleanup_max_items": "Auto-clear read items beyond count (0 = off)",
           "review_account": "Default reviewer login", "review_accounts": "More reviewer logins",
           "review_profile": "Profile that runs reviews", "fallback_profile": "Profile for pull requests Hermes did not open",
           "merge_method": "Merge method", "auto_repos": "Automation: repositories and steps",
