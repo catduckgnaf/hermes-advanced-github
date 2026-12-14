@@ -36,7 +36,7 @@ SCHEMA_VERSION = "3"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
-DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False,
+DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ignored_repositories": "",
             # Who the page hands agent work to: a profile for pull requests Hermes did not open, the profile that
             # runs reviews, and the GitHub logins a review can be made as. ``review_account`` is the default and
             # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
@@ -221,6 +221,18 @@ def auto_active(entry: dict) -> list:
 
 def auto_work_rounds(conf: dict) -> int:
     return _int(conf.get("auto_work_rounds"), 3, 1, 10)
+
+
+def ignored_repositories(conf: dict) -> set[str]:
+    """Configured ``owner/repo`` names, normalized for case and whitespace."""
+    raw = conf.get("ignored_repositories")
+    values = raw if isinstance(raw, (list, tuple, set)) else re.split(r"[,\s]+", str(raw or ""))
+    return {value.strip().lower() for value in values if isinstance(value, str) and value.strip()}
+
+
+def is_ignored_repo(conf: dict, repo: Any) -> bool:
+    """Whether ``repo`` is hidden by this profile's opt-in ignore list."""
+    return str(repo or "").strip().lower() in ignored_repositories(conf)
 
 
 def profile_name() -> str:
@@ -644,7 +656,7 @@ class Mirror:
     def pr_row(self, repo: str, number: int) -> Optional[dict]:
         """One mirrored pull request by repository and number, or ``None`` when the mirror does not know it."""
         r = self.db.execute("SELECT * FROM pr WHERE key=?", (f"{repo}#{number}",)).fetchone()
-        return dict(r) if r else None
+        return dict(r) if r and not is_ignored_repo(self.conf, repo) else None
 
     def live_pr_state(self, repo: str, number: int) -> str:
         """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``),
@@ -713,6 +725,8 @@ class Mirror:
         out = []
         for r in self.db.execute(f"SELECT * FROM thread WHERE {where} ORDER BY updated_at DESC"):
             d = dict(r)
+            if is_ignored_repo(self.conf, d["repo"]):
+                continue
             d["unread"], d["private"] = bool(d["unread"]), bool(d["private"])
             d["pr_key"] = pr_key_of(d["api_url"])
             pr = prs.get(d["pr_key"]) or {}
@@ -730,7 +744,8 @@ class Mirror:
         no approval or changes requested yet), ``my_repos`` (opened by others in yours) and ``review`` (your
         review requested elsewhere)."""
         login = (self.meta("login") or "").lower()
-        rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' ORDER BY updated_at DESC")]
+        rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' ORDER BY updated_at DESC")
+                if not is_ignored_repo(self.conf, r["repo"])]
         for r in rows:
             r["draft"] = bool(r["draft"])
         theirs = lambda r: r["repo"].split("/", 1)[0].lower() != login
@@ -744,6 +759,8 @@ class Mirror:
         total = 0
         for r in self.db.execute("SELECT * FROM thread"):
             d = dict(r)
+            if is_ignored_repo(self.conf, d["repo"]):
+                continue
             total += 1
             if d["unread"]:
                 d["pr_key"] = pr_key_of(d["api_url"])
@@ -758,6 +775,9 @@ class Mirror:
         """``read`` (mark read), ``done`` (out of the inbox) or ``mute`` (unsubscribe, then done)."""
         if not THREAD_RE.match(str(thread)):
             return {"ok": False, "message": "Not a GitHub thread id."}
+        row = self.db.execute("SELECT repo FROM thread WHERE id=?", (str(thread),)).fetchone()
+        if row and is_ignored_repo(self.conf, row["repo"]):
+            return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
         if action == "read":
             self._call("PATCH", f"/notifications/threads/{thread}")
             self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (self.clock(), thread))
@@ -776,9 +796,14 @@ class Mirror:
         if repo:
             if not REPO_RE.match(repo):
                 return {"ok": False, "message": "Not a repository name."}
-            self._call("PUT", f"/repos/{repo}/notifications", body={"last_read_at": stamp})
-            n = self.db.execute("UPDATE thread SET unread=0 WHERE repo=? AND unread=1", (repo,)).rowcount
+            if is_ignored_repo(self.conf, repo):
+                return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
+            targets = [repo]
         else:
-            self._call("PUT", "/notifications", body={"last_read_at": stamp})
-            n = self.db.execute("UPDATE thread SET unread=0 WHERE unread=1").rowcount
+            targets = [r[0] for r in self.db.execute("SELECT DISTINCT repo FROM thread WHERE unread=1")
+                       if not is_ignored_repo(self.conf, r[0])]
+        n = 0
+        for target in targets:
+            self._call("PUT", f"/repos/{target}/notifications", body={"last_read_at": stamp})
+            n += self.db.execute("UPDATE thread SET unread=0 WHERE repo=? AND unread=1", (target,)).rowcount
         return {"ok": True, "message": f"Marked {n} read on GitHub."}
