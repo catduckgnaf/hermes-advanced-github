@@ -349,6 +349,9 @@ def test_the_page_sends_through_supported_apis_only():
     assert "host.composer.submit(" in js and "host.openSession(" in js and "host.newChat(" in js
     assert "'/review-plan'" in js and "'/agent-plan'" in js
     assert "Work on comments" in js and "`Review as ${target}`" in js
+    assert "className: 'agh-review-button'" in js
+    assert ".agh-review-button{min-height:44px;" in js
+    assert ".agh-actions{display:flex;flex-wrap:wrap;" in js
     for brittle in ("querySelector", "MutationObserver", "innerHTML", "dispatchEvent", "KeyboardEvent", "localStorage"):
         assert brittle not in js, brittle
     # the review account is chosen from what the backend offers, defaulting to its default
