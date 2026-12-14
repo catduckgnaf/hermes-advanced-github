@@ -120,6 +120,10 @@ def merge(body: MergeReq) -> dict:
     return _service().merge_pr(body.repo, body.number, body.head, body.confirmed)
 
 
+class AutoKey(BaseModel):
+    key: str = Field(min_length=10, max_length=260)
+
+
 class AutoAck(BaseModel):
     key: str = Field(min_length=10, max_length=260)
     ok: bool = False
@@ -132,6 +136,11 @@ class AutoAck(BaseModel):
 @router.post("/auto-next")
 def auto_next() -> dict:
     return _service().auto_next()
+
+
+@router.post("/auto-verify")
+def auto_verify(body: AutoKey) -> dict:
+    return _service().auto_verify(body.key)
 
 
 @router.post("/auto-ack")

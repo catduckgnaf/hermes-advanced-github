@@ -42,15 +42,36 @@ class AutoFake(MergeFake):
         self.lists = 0
         self.gates_read = 0
         self.after_first_gate = None  # replaces ``live`` once the first live gate read happened
+        self.page_size = None         # when set, the list query is answered in pages of this size
+        self.pages = []               # the ``after`` cursor of every list query
+        self.live_heads = None        # {number: (state, head)} for the head check; defaults to ``nodes``
+        self.head_reads = 0
 
     def __call__(self, method, url, headers, body):
         path = url[len(core.API):]
-        if path == "/graphql":
+        if path == "/graphql" and not self.status:
             q = json.loads(body)["query"]
             if "pullRequests(states" in q:
                 self.lists += 1
                 self.calls.append((method, path, headers, None))
-                return 200, {}, json.dumps({"data": {"repository": {"pullRequests": {"nodes": self.nodes}}}}).encode()
+                after = json.loads(body)["variables"].get("after")
+                self.pages.append(after)
+                size = self.page_size or len(self.nodes) or 1
+                start = int(after) if after else 0
+                chunk = self.nodes[start:start + size]
+                more = start + size < len(self.nodes)
+                conn = {"pageInfo": {"hasNextPage": more, "endCursor": str(start + size) if more else None},
+                        "nodes": chunk}
+                return 200, {}, json.dumps({"data": {"repository": {"pullRequests": conn}}}).encode()
+            if "AutoHead" in q:
+                self.head_reads += 1
+                number = json.loads(body)["variables"]["p"]
+                live = (self.live_heads or {}).get(number)
+                if live is None:
+                    node = next((n for n in self.nodes if n["number"] == number), None)
+                    live = ("OPEN", node["headRefOid"]) if node else ("CLOSED", "")
+                return 200, {}, json.dumps({"data": {"repository": {"pullRequest":
+                                            {"state": live[0], "headRefOid": live[1]}}}}).encode()
             if "mergeStateStatus" in q:
                 self.gates_read += 1
                 if self.gates_read > 1 and self.after_first_gate is not None:
@@ -200,6 +221,78 @@ def test_a_queued_send_for_a_head_that_moved_is_dropped_not_sent(tmp_path, monke
     plans = env.led.claim_queued({REPO}, env.clock["now"])
     assert [p["head"] for p in plans] == [HEAD]
     assert any(r["state"] == "skipped" and r["head"] == OLD[:8] for r in env.rows("own-review"))
+
+
+def test_every_open_pull_request_is_read_across_pages(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
+    env.fake.page_size = core.AUTO_PAGE
+    env.fake.nodes = [pr_node(number=n) for n in range(1, 2 * core.AUTO_PAGE + 6)]   # more than two pages
+    out = env.tick()
+    assert env.fake.pages == [None, str(core.AUTO_PAGE), str(2 * core.AUTO_PAGE)]
+    assert len(out["queued"]) == len(env.fake.nodes) and out["errors"] == []
+    assert {r["number"] for r in env.rows("own-review")} == {n["number"] for n in env.fake.nodes}
+
+
+def test_a_repository_past_the_page_limit_is_reported_not_skipped_quietly(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "AUTO_PAGE", 2)
+    monkeypatch.setattr(core, "AUTO_MAX_PAGES", 2)
+    env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
+    env.fake.page_size = 2
+    env.fake.nodes = [pr_node(number=n) for n in range(1, 8)]
+    out = env.tick()
+    assert len(env.fake.pages) == 2 and out["ok"] is False
+    assert any(REPO in e and "most recently updated" in e for e in out["errors"])
+    assert service.auto_status(mirror=env.m, ledger=env.led)["error"] != ""
+    # a pull request that was not read is not a closed one: a send queued for it is not dropped
+    env.fake.nodes = [pr_node(number=n) for n in range(1, 8)]
+    env.led.queue(REPO, 99, OLD, "own-review", {"k": 1}, "q", env.clock["now"])
+    env.tick()
+    assert [r["state"] for r in env.rows("own-review") if r["number"] == 99] == ["queued"]
+
+
+def test_a_claimed_send_is_checked_against_github_and_dropped_when_the_head_moved(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
+    env.fake.nodes = [pr_node(head=OLD)]
+    env.tick()
+    env.fake.live_heads = {7: ("OPEN", HEAD)}                       # the branch moved after the pass read it
+    assert service.auto_next(mirror=env.m, ledger=env.led, origins=env.book)["plans"] == []
+    row = env.rows("own-review")[0]
+    assert row["state"] == "skipped" and "head changed" in row["detail"] and env.fake.head_reads >= 1
+
+
+def test_a_claimed_send_for_a_closed_pull_request_is_dropped(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
+    env.fake.nodes = [pr_node()]
+    env.tick()
+    env.fake.live_heads = {7: ("MERGED", HEAD)}
+    assert service.auto_next(mirror=env.m, ledger=env.led, origins=env.book)["plans"] == []
+    assert env.rows("own-review")[0]["state"] == "skipped"
+
+
+def test_a_head_that_could_not_be_confirmed_is_not_sent_and_stays_queued(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
+    env.fake.nodes = [pr_node()]
+    env.tick()
+    env.fake.status = 502
+    assert service.auto_next(mirror=env.m, ledger=env.led, origins=env.book)["plans"] == []
+    row = env.rows("own-review")[0]
+    assert row["state"] == "queued" and row["attempts"] == 0
+    env.fake.status = 0
+    env.clock["now"] += 1
+    assert len(service.auto_next(mirror=env.m, ledger=env.led, origins=env.book)["plans"]) == 1
+
+
+def test_verify_just_before_dispatch_catches_a_head_that_moved_after_the_claim(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
+    env.fake.nodes = [pr_node()]
+    env.tick()
+    plan = service.auto_next(mirror=env.m, ledger=env.led, origins=env.book)["plans"][0]
+    assert service.auto_verify(plan["key"], mirror=env.m, ledger=env.led) == {"ok": True, "current": True}
+    env.fake.live_heads = {7: ("OPEN", OLD)}
+    assert service.auto_verify(plan["key"], mirror=env.m, ledger=env.led) == {"ok": True, "current": False}
+    assert env.rows("own-review")[0]["state"] == "skipped"
+    assert service.auto_verify("nonsense", mirror=env.m, ledger=env.led)["current"] is False
+    assert not service.auto_ack(plan["key"], True, ledger=env.led)["ok"]     # settled: it cannot be acknowledged as sent
 
 
 def test_an_interrupted_send_is_never_sent_again_by_itself(tmp_path, monkeypatch):

@@ -580,6 +580,9 @@ export default {
       try {
         const next = await ctx.rest('/auto-next', { method: 'POST', body: {} })
         for (const item of next?.plans || []) {
+          // Confirm the head is still current right before sending; a moved head drops the send.
+          const live = await ctx.rest('/auto-verify', { method: 'POST', body: { key: item.key } })
+          if (!live?.ok || !live.current) continue
           const res = await dispatch(ctx, item.plan)
           await ctx.rest('/auto-ack', { method: 'POST', body: { key: item.key, ok: !!res.ok && !res.draft,
             detail: res.ok ? (res.draft ? 'Left in the composer for you to send.' : `Sent (${res.where}).`) : 'Could not open a chat.' } })

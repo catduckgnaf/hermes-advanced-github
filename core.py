@@ -50,7 +50,8 @@ AUTO_STALE = 600       # seconds before an interrupted claim may be taken again 
 AUTO_RETRY = 300       # seconds before a failed action is tried again
 AUTO_ATTEMPTS = 3      # tries per repository, pull request, head and step
 AUTO_EVERY = 60        # seconds between automation passes
-AUTO_MAX_PRS = 20      # pull requests read from GitHub per pass
+AUTO_PAGE = 50         # open pull requests read per GraphQL page
+AUTO_MAX_PAGES = 20    # pages per repository per pass (1000 pull requests); more is reported, never skipped quietly
 AUTO_KEEP = 30 * 86400
 PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
@@ -90,12 +91,16 @@ MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }"""
 # Open pull requests of one opted-in repository with what automation decides on: the head, every review's commit,
 # unresolved threads and the CI rollup of the head commit.
-AUTO_QUERY = """query($o: String!, $n: String!, $f: Int!) { repository(owner: $o, name: $n) {
-  pullRequests(states: OPEN, first: $f, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
+AUTO_QUERY = """query($o: String!, $n: String!, $f: Int!, $after: String) { repository(owner: $o, name: $n) {
+  pullRequests(states: OPEN, first: $f, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pageInfo { hasNextPage endCursor } nodes {
     number title isDraft headRefOid author { login } reviewDecision
     reviews(last: 50) { nodes { state author { login } commit { oid } } }
     reviewThreads(first: 100) { totalCount nodes { isResolved } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } } }"""
+# The live state of one pull request, read just before a queued send is handed over.
+AUTO_HEAD_QUERY = """query AutoHead($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) {
+  pullRequest(number: $p) { state headRefOid } } }"""
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
 MERGE_METHODS = ("squash", "merge", "rebase")
 

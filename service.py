@@ -412,6 +412,22 @@ def auto_next(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins:
             m.close()
 
 
+def auto_verify(key: Any, mirror: Optional[core.Mirror] = None, ledger: Any = None) -> dict:
+    """The page asks, just before sending a claimed plan, whether its head is still the pull request's head. Anything
+    but a confirmed yes means do not send (a moved head also settles the send as skipped)."""
+    if not isinstance(key, str) or not ACK_KEY_RE.match(key):
+        return {"ok": False, "current": False, "message": "Not an automation key."}
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        return {"ok": True, "current": auto.verify_claimed(m, key, ledger)}
+    except Exception as exc:
+        return {"ok": False, "current": False, "message": str(exc)[:200]}
+    finally:
+        if own:
+            m.close()
+
+
 def auto_ack(key: Any, ok: Any, detail: Any = "", ledger: Any = None) -> dict:
     """The page says how a claimed send went. Only a key it was handed (a claimed row) can be settled."""
     if not isinstance(key, str) or not ACK_KEY_RE.match(key):

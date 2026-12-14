@@ -136,6 +136,33 @@ class Ledger:
             return out
         return self._txn(go)
 
+    def claimed(self, key: str) -> Optional[dict]:
+        """The repository, number and head of a send that is claimed right now, else ``None``."""
+        with closing(self._open()) as db:
+            row = db.execute("SELECT repo, number, head FROM auto WHERE key=? AND state='claimed'", (key,)).fetchone()
+        return {"repo": row[0], "number": row[1], "head": row[2]} if row else None
+
+    def settle_claimed(self, key: str, state: str, detail: str, now) -> bool:
+        """End a claimed send without sending it (``skipped``). Only a claimed row changes."""
+        def go(db):
+            row = self._row(db, key)
+            if not row or row[0] != "claimed":
+                return False
+            db.execute("UPDATE auto SET state=?, at=?, detail=?, plan='' WHERE key=?", (state, now, detail[:300], key))
+            return True
+        return self._txn(go)
+
+    def release(self, key: str, detail: str, now) -> bool:
+        """Give a claimed send back to the queue, unsent and not counted as an attempt."""
+        def go(db):
+            row = self._row(db, key)
+            if not row or row[0] != "claimed":
+                return False
+            db.execute("UPDATE auto SET state='queued', at=?, detail=?, attempts=MAX(attempts-1, 0) WHERE key=?",
+                       (now, detail[:300], key))
+            return True
+        return self._txn(go)
+
     def ack(self, key: str, ok: bool, detail: str, now) -> bool:
         """The page reports how a send went. Only a claimed row can be settled, once."""
         def go(db):
@@ -258,13 +285,16 @@ def run_pass(m: core.Mirror, ledger: Optional[Ledger] = None, origins: Optional[
         repo = entry["repo"]
         owner, name = repo.split("/", 1)
         try:
-            data = m._graphql(core.AUTO_QUERY, {"o": owner, "n": name, "f": core.AUTO_MAX_PRS})
+            nodes, complete = _open_prs(m, owner, name)
         except core.GitHubError as exc:
             out["errors"].append(f"{repo}: {exc}")
             continue
-        nodes = (((data.get("repository") or {}).get("pullRequests") or {}).get("nodes")) or []
         prs = [read_pr(n) for n in nodes if n]
-        led.supersede(repo, {p["number"]: p["head"] for p in prs}, now)
+        if complete:
+            led.supersede(repo, {p["number"]: p["head"] for p in prs}, now)
+        else:  # a pull request that was not read is not a closed one: leave its queued sends alone
+            out["errors"].append(f"{repo}: only the {len(prs)} most recently updated open pull requests were read; "
+                                 "the rest get no automation this pass")
         for pr in prs:
             try:
                 _handle(m, led, book, repo, steps, entry, pr, now, out)
@@ -273,6 +303,46 @@ def run_pass(m: core.Mirror, ledger: Optional[Ledger] = None, origins: Optional[
     m.set_meta(auto_error="; ".join(out["errors"])[:300])
     out["ok"] = not out["errors"]
     return out
+
+
+def _open_prs(m: core.Mirror, owner: str, name: str) -> tuple:
+    """Every open pull request of one repository, a page at a time. ``(nodes, complete)``: ``complete`` is False
+    only when the page limit was reached with more still open, which the caller reports instead of skipping quietly."""
+    nodes: list = []
+    after = None
+    for _ in range(core.AUTO_MAX_PAGES):
+        data = m._graphql(core.AUTO_QUERY, {"o": owner, "n": name, "f": core.AUTO_PAGE, "after": after})
+        conn = (data.get("repository") or {}).get("pullRequests") or {}
+        nodes.extend(conn.get("nodes") or [])
+        info = conn.get("pageInfo") or {}
+        after = info.get("endCursor")
+        if not info.get("hasNextPage") or not after:
+            return nodes, True
+    return nodes, False
+
+
+def verify_plan(m: core.Mirror, led: Ledger, repo: str, number: int, head: str, key: str, now) -> bool:
+    """Read the pull request from GitHub right now. ``True`` only when it is open and still at ``head``. A moved head
+    or a closed pull request settles the claimed send as skipped; a read that fails puts it back in the queue, so
+    nothing is sent for a head that was not confirmed current."""
+    owner, name = repo.split("/", 1)
+    try:
+        data = m._graphql(core.AUTO_HEAD_QUERY, {"o": owner, "n": name, "p": int(number)})
+    except core.GitHubError as exc:
+        led.release(key, f"Could not confirm the head: {exc}", now)
+        return False
+    pr = (data.get("repository") or {}).get("pullRequest") or {}
+    if pr.get("state") == "OPEN" and pr.get("headRefOid") == head:
+        return True
+    led.settle_claimed(key, "skipped", "The head changed or the pull request closed before this was sent.", now)
+    return False
+
+
+def verify_claimed(m: core.Mirror, key: str, led: Optional[Ledger] = None) -> bool:
+    """The page asks just before it sends a claimed plan whether its head is still current."""
+    led = led or Ledger()
+    row = led.claimed(key)
+    return bool(row) and verify_plan(m, led, row["repo"], row["number"], row["head"], key, m.clock())
 
 
 def _unmet(gates: list) -> str:
@@ -429,4 +499,7 @@ def next_plans(m: core.Mirror, ledger: Optional[Ledger] = None, origins: Optiona
     except core.GitHubError:
         pass
     active = {k for k, e in cfg.items() if core.auto_active(e)}
-    return {"ok": True, "plans": led.claim_queued(active, m.clock())}
+    now = m.clock()
+    plans = [p for p in led.claim_queued(active, now)
+             if verify_plan(m, led, p["repo"], p["number"], p["head"], p["key"], now)]
+    return {"ok": True, "plans": plans}
