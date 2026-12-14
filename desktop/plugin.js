@@ -241,7 +241,10 @@ function fromReceipt(rec, cancelRequested) {
   if (rec?.status === 'terminal') {
     const o = String(rec.outcome || '')
     if (o === 'completed') return ['completed', 'Finished.']
-    if (o === 'cancelled' || o === 'interrupted' || (cancelRequested && o && o !== 'failed')) return ['cancelled', 'Cancelled.']
+    // Cancelled only when a cancel is established: the gateway says so, or this run asked for one. The gateway also
+    // interrupts work for its own reasons (a restart, a stop elsewhere), and that is a failure, with Retry.
+    if (o === 'cancelled' || (cancelRequested && o && o !== 'failed')) return ['cancelled', 'Cancelled.']
+    if (o === 'interrupted') return ['failed', 'The gateway interrupted the run before it finished.']
     if (o) return ['failed', `The run ended: ${o}.`]
   }
   return null

@@ -566,6 +566,7 @@ out.followCompleted = await follow([{ status: 'queued' }, { status: 'started' },
 out.followFailed = await follow([{ status: 'started' }, { status: 'terminal', outcome: 'failed' }])
 out.followCancelled = await follow([{ status: 'started' }, { status: 'terminal', outcome: 'cancelled' }])
 out.followCancelRequested = await follow([{ status: 'terminal', outcome: 'interrupted' }], { cancel_requested: true })
+out.followInterrupted = await follow([{ status: 'started' }, { status: 'terminal', outcome: 'interrupted' }])
 out.followUnknown = await follow([{ status: 'unknown' }])
 out.followUnknownPolls = calls.filter(c => c[0] === 'prompt.receipt').length
 // Unknown and incomplete answers never end the run; the first answer the page recognizes does.
@@ -771,6 +772,8 @@ def test_status_follows_the_gateway_receipt_to_each_end_state(page):
     assert [s for s, _ in page["followFailed"]] == ["running", "failed"] and "failed" in page["followFailed"][-1][1]
     assert [s for s, _ in page["followCancelled"]] == ["running", "cancelled"]
     assert [s for s, _ in page["followCancelRequested"]] == ["cancelled"]
+    # Interrupted by the gateway with no cancel from this run (a restart, a stop elsewhere) is a failure, not Cancelled.
+    assert page["followInterrupted"][-1] == ["failed", "The gateway interrupted the run before it finished."]
     # An answer the page does not recognize is not an outcome: noted once, the run stays open and polling goes on.
     assert [s for s, _ in page["followUnknown"]] == [None] and "does not recognize" in page["followUnknown"][0][1]
     assert page["followUnknownPolls"] == 3000
