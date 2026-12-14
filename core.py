@@ -42,7 +42,16 @@ DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False,
             # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
             # offered too. Empty means "none configured": the token's own login is then the only choice.
             "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
-            "merge_method": "squash"}
+            "merge_method": "squash",
+            # Optional per repository automation, all off until a repository is listed (see ``auto_config``).
+            "auto_repos": "", "auto_paused": "", "auto_work_rounds": 3, "auto_review_released": ""}
+AUTO_STEPS = ("review", "own-review", "work", "merge")
+AUTO_STALE = 600       # seconds before an interrupted claim may be taken again (nothing is sent before a claim settles)
+AUTO_RETRY = 300       # seconds before a failed action is tried again
+AUTO_ATTEMPTS = 3      # tries per repository, pull request, head and step
+AUTO_EVERY = 60        # seconds between automation passes
+AUTO_MAX_PRS = 20      # pull requests read from GitHub per pass
+AUTO_KEEP = 30 * 86400
 PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
@@ -75,9 +84,18 @@ PR_FIELDS = """fragment P on PullRequest { number title url state isDraft review
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
-  state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision
+  state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision author { login }
+  latestOpinionatedReviews(first: 50) { nodes { state author { login } commit { oid } } }
   reviewThreads(first: 100) { totalCount nodes { isResolved } }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }"""
+# Open pull requests of one opted-in repository with what automation decides on: the head, every review's commit,
+# unresolved threads and the CI rollup of the head commit.
+AUTO_QUERY = """query($o: String!, $n: String!, $f: Int!) { repository(owner: $o, name: $n) {
+  pullRequests(states: OPEN, first: $f, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes {
+    number title isDraft headRefOid author { login } reviewDecision
+    reviews(last: 50) { nodes { state author { login } commit { oid } } }
+    reviewThreads(first: 100) { totalCount nodes { isResolved } }
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } } }"""
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
 MERGE_METHODS = ("squash", "merge", "rebase")
 
@@ -160,6 +178,44 @@ def review_logins(conf: dict) -> list:
             seen.add(value.lower())
             out.append(value)
     return out[:8]
+
+
+def _tokens(raw: Any) -> list:
+    return [str(v).strip() for v in (raw if isinstance(raw, (list, tuple)) else re.split(r"[,\s;]+", str(raw or ""))) if str(v).strip()]
+
+
+def auto_config(conf: dict) -> dict:
+    """Per repository automation from ``auto_repos`` (``owner/repo:step+step``, steps ``review``, ``own-review``,
+    ``work``, ``merge``) minus ``auto_paused`` (``owner/repo`` for every step, or ``owner/repo:step``). Keyed by the
+    lower-cased repository. Nothing listed means nothing runs. ``own-review`` (this plugin is the runner) replaces
+    ``review`` (the existing scheduled review is the runner and the plugin only watches it): never both."""
+    out: dict = {}
+    for token in _tokens(conf.get("auto_repos")):
+        repo, _, rest = token.partition(":")
+        steps = [s for s in re.split(r"[+|]", rest) if s in AUTO_STEPS]
+        if not REPO_RE.match(repo) or not steps:
+            continue
+        entry = out.setdefault(repo.lower(), {"repo": repo, "steps": [], "paused": set()})
+        entry["steps"] += [s for s in steps if s not in entry["steps"]]
+    for entry in out.values():
+        if "own-review" in entry["steps"] and "review" in entry["steps"]:
+            entry["steps"].remove("review")
+    for token in _tokens(conf.get("auto_paused")):
+        repo, _, rest = token.partition(":")
+        entry = out.get(repo.lower())
+        if entry:
+            entry["paused"] |= {s for s in re.split(r"[+|]", rest) if s in AUTO_STEPS} if rest else set(AUTO_STEPS)
+    return out
+
+
+def auto_active(entry: dict) -> list:
+    """The enabled steps of one repository that are not paused. Pausing ``review`` pauses ``own-review`` too."""
+    paused = set(entry.get("paused") or ())
+    return [s for s in entry.get("steps") or [] if s not in paused and not (s == "own-review" and "review" in paused)]
+
+
+def auto_work_rounds(conf: dict) -> int:
+    return _int(conf.get("auto_work_rounds"), 3, 1, 10)
 
 
 def profile_name() -> str:
@@ -612,6 +668,10 @@ class Mirror:
         total = int(threads.get("totalCount") or 0)
         unresolved = sum(1 for t in (threads.get("nodes") or []) if not (t or {}).get("isResolved"))
         decision, state = str(pr.get("reviewDecision") or ""), str(pr.get("mergeStateStatus") or "")
+        author = str(((pr.get("author") or {}).get("login")) or "").lower()
+        fresh = any(r and r.get("state") == "APPROVED" and ((r.get("commit") or {}).get("oid") == head)
+                    and str((r.get("author") or {}).get("login") or "").lower() not in ("", author)
+                    for r in ((pr.get("latestOpinionatedReviews") or {}).get("nodes") or []))
         gates = [
             _gate("open", "Open and ready", pr.get("state") == "OPEN" and not pr.get("isDraft"),
                   "Draft pull requests are not merged." if pr.get("isDraft") else f"State {pr.get('state')}."),
@@ -620,6 +680,8 @@ class Mirror:
             _gate("approval", "Approved", decision == "APPROVED",
                   {"CHANGES_REQUESTED": "Changes are requested.", "REVIEW_REQUIRED": "A required review is missing.",
                    "": "No approving review is recorded."}.get(decision, f"Review decision {decision}.")),
+            _gate("fresh", "Approved on this exact head by someone other than the author", fresh,
+                  "No approval from another account is recorded on this head (an older head's approval does not count)."),
             _gate("threads", "No unresolved review findings", total <= 100 and unresolved == 0,
                   f"{unresolved} unresolved thread(s)." if total <= 100 else "More than 100 threads; not verified."),
             _gate("protection", "Branch protection satisfied", state == "CLEAN" and pr.get("mergeable") == "MERGEABLE",

@@ -118,3 +118,22 @@ def merge_check(body: PrRef) -> dict:
 @router.post("/merge")
 def merge(body: MergeReq) -> dict:
     return _service().merge_pr(body.repo, body.number, body.head, body.confirmed)
+
+
+class AutoAck(BaseModel):
+    key: str = Field(min_length=10, max_length=260)
+    ok: bool = False
+    detail: str = Field(default="", max_length=300)
+
+
+# Opt-in automation (off until ``auto_repos`` lists a repository). /auto-next hands the page the review and work
+# sends that are due, each claimed once; /auto-ack records how a send went. Merging is done by the gateway hook, never here.
+
+@router.post("/auto-next")
+def auto_next() -> dict:
+    return _service().auto_next()
+
+
+@router.post("/auto-ack")
+def auto_ack(body: AutoAck) -> dict:
+    return _service().auto_ack(body.key, body.ok, body.detail)
