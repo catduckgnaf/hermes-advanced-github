@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Configurable reviewer identity.** Review is one button that uses this profile's default reviewer (`review_account`, empty by default), the only available account automatically, or another chosen per pull request under **As…**. New `review_accounts` setting for more logins. Choices come only from settings and the token's own login; the account that opened the pull request is never offered, and review is explained as unavailable when no account is eligible. This replaces the built-in `duckcatgnaf` default: set `review_account: duckcatgnaf` to keep it.
 - Review and Work on comments check the pull request's live state on GitHub before planning, so a pull request closed since the last poll is refused (and so is one whose state cannot be confirmed).
 - **No duplicate pop-ups with Advanced Inbox.** A new *When Advanced Inbox is on* setting: Auto (default) hides GitHub pop-ups while Advanced Inbox is on, using the app's read-only plugin on/off map; Always hide and Always show override it, which is also the override when the app cannot report it.
 - **Settings is a screen with Save and Cancel**, not a button that toggles a panel. Pop-up edits are staged and written only on Save; Cancel discards them; Back asks first when there are unsaved edits. The main page keeps its state. The token still goes through Hermes' own secure Set flow.

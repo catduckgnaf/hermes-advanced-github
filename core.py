@@ -38,8 +38,10 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
 DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False,
             # Who the page hands agent work to: a profile for pull requests Hermes did not open, the profile that
-            # runs reviews, and the dedicated review account's login (the other choice is the token's own login).
-            "fallback_profile": "coding", "review_profile": "coding", "review_account": "duckcatgnaf",
+            # runs reviews, and the GitHub logins a review can be made as. ``review_account`` is the default and
+            # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
+            # offered too. Empty means "none configured": the token's own login is then the only choice.
+            "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
             "merge_method": "squash"}
 PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
@@ -142,9 +144,22 @@ def profile_setting(conf: dict, key: str) -> str:
 
 
 def review_account(conf: dict) -> str:
-    """The dedicated review account's login from the settings, or the default when it is not a valid login."""
+    """This profile's default reviewer login from the settings, or ``""`` when unset or not a valid login."""
     value = str(conf.get("review_account") or "").strip()
-    return value if LOGIN_RE.match(value) else str(DEFAULTS["review_account"])
+    return value if LOGIN_RE.match(value) else ""
+
+
+def review_logins(conf: dict) -> list:
+    """The reviewer logins configured for this profile, default first, valid and unique (case-insensitive).
+    ``review_accounts`` may be a list or a comma or space separated string. At most 8."""
+    raw = conf.get("review_accounts")
+    extra = raw if isinstance(raw, (list, tuple)) else re.split(r"[,\s]+", str(raw or ""))
+    out, seen = [], set()
+    for value in [review_account(conf)] + [str(v).strip() for v in extra]:
+        if value and LOGIN_RE.match(value) and value.lower() not in seen:
+            seen.add(value.lower())
+            out.append(value)
+    return out[:8]
 
 
 def profile_name() -> str:

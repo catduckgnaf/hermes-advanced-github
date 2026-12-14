@@ -43,7 +43,7 @@ class FakeGitHub:
         if self.status:
             return self.status, {}, b'{"message": "nope"}'
         if path == "/user":
-            return 200, {}, json.dumps({"login": "catduck"}).encode()
+            return 200, {}, json.dumps({"login": getattr(self, "login", "catduck")}).encode()
         if path.startswith("/notifications?"):
             if self.not_modified and "If-Modified-Since" in headers:
                 return 304, {"x-poll-interval": "60"}, b""

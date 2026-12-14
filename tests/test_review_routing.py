@@ -19,12 +19,27 @@ _spec.loader.exec_module(_fakes)
 FakeGitHub, pr_node = _fakes.FakeGitHub, _fakes.pr_node
 
 
+# This profile's setup: a dedicated reviewer configured as the default (the shipped default is empty).
+CONF = {**core.DEFAULTS, "review_account": "duckcatgnaf"}
+
+
+def mirror_with(tmp_path, monkeypatch, conf, prs=None, login="catduck"):
+    """A polled mirror whose token login is ``login``, with the given settings and pull requests (mine, review)."""
+    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
+    fake = FakeGitHub()
+    fake.login = login
+    fake.mine, fake.review = (prs or ([], []))
+    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: 1_800_000_000.0, conf=dict(conf))
+    m.poll()
+    return m, core.Origins(tmp_path / "origins.db")
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
     fake = FakeGitHub()
     clock = {"now": 1_800_000_000.0}
-    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: clock["now"], conf=dict(core.DEFAULTS))
+    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: clock["now"], conf=dict(CONF))
     book = core.Origins(tmp_path / "origins.db")
     fake.mine = [pr_node("catduck/app", 7, "Mine", author="catduck", ci="SUCCESS")]
     fake.owned = [pr_node("catduck/app", 9, "Theirs", author="someone")]
@@ -47,7 +62,7 @@ def test_review_without_an_account_uses_the_default(env):
     m, book, _ = env
     plan = service.review_plan("catduck/app", 7, mirror=m, origins=book)
     assert plan["ok"] and plan["account"] == "duckcatgnaf"
-    assert "duckcatgnaf" in plan["prompt"] and "on-demand review procedure" in plan["prompt"]
+    assert "review procedure for duckcatgnaf" in plan["prompt"]
 
 
 def test_review_as_the_current_account_is_allowed_and_says_so(env):
@@ -60,17 +75,16 @@ def test_review_as_the_current_account_is_allowed_and_says_so(env):
 def test_review_refuses_an_account_that_is_not_offered(env):
     m, book, _ = env
     out = service.review_plan("catduck/app", 7, account="somebody-else", mirror=m, origins=book)
-    assert not out["ok"] and "duckcatgnaf" in out["message"] and "catduck" in out["message"]
+    assert not out["ok"] and out["message"] == "Choose duckcatgnaf."  # only the eligible account is named
 
 
-def test_the_review_account_cannot_review_its_own_pull_request(tmp_path, monkeypatch):
-    monkeypatch.setenv("GITHUB_TOKEN", "t0ken")
-    fake = FakeGitHub()
-    fake.mine = [pr_node("o/r", 1, "By the bot", author="duckcatgnaf")]
-    m = core.Mirror(tmp_path, fetch=fake, clock=lambda: 1_800_000_000.0, conf=dict(core.DEFAULTS))
-    m.poll()
-    out = service.review_plan("o/r", 1, mirror=m, origins=core.Origins(tmp_path / "o.db"))
-    assert not out["ok"] and "cannot review it" in out["message"]
+def test_the_default_reviewer_cannot_review_its_own_pull_request(tmp_path, monkeypatch):
+    m, book = mirror_with(tmp_path, monkeypatch, CONF, ([pr_node("o/r", 1, "By the bot", author="duckcatgnaf")], []))
+    asked = service.review_plan("o/r", 1, account="duckcatgnaf", mirror=m, origins=book)
+    assert not asked["ok"] and "duckcatgnaf opened this pull request" in asked["message"]
+    # without a request, the eligible alternate (this profile's login) stands in and the message says so
+    plan = service.review_plan("o/r", 1, mirror=m, origins=book)
+    assert plan["ok"] and plan["account"] == "catduck" and "duckcatgnaf opened it" in plan["message"]
     m.close()
 
 
@@ -88,8 +102,9 @@ def test_neither_account_can_review_its_own_pull_request(env):
 
 def test_review_account_setting_is_validated(env):
     m, _, _ = env
+    assert core.DEFAULTS["review_account"] == "" and core.DEFAULTS["review_accounts"] == ""  # nothing hardcoded
     m.conf = {**core.DEFAULTS, "review_account": "not a login!"}
-    assert core.review_account(m.conf) == "duckcatgnaf"
+    assert core.review_account(m.conf) == ""
     m.conf = {**core.DEFAULTS, "review_account": "other-bot"}
     assert service._accounts(m)["default"] == "other-bot"
 
@@ -142,7 +157,7 @@ def test_a_double_click_is_refused_then_allowed_after_the_window(env):
 
 def test_profile_settings_fall_back_when_invalid(env):
     m, book, _ = env
-    m.conf = {**core.DEFAULTS, "review_profile": "../../etc", "fallback_profile": ""}
+    m.conf = {**CONF, "review_profile": "../../etc", "fallback_profile": ""}
     assert core.profile_setting(m.conf, "review_profile") == "coding"
     assert core.profile_setting(m.conf, "fallback_profile") == "coding"
     assert service.review_plan("catduck/app", 7, mirror=m, origins=book)["target"]["profile"] == "coding"
@@ -324,7 +339,8 @@ def test_the_hook_and_routes_are_wired():
     assert '"/review-plan"' in api and '"/agent-plan"' in api
     manifest = (ROOT / "plugin.yaml").read_text()
     assert manifest.count("- post_tool_call") == 2
-    for key, default in (("review_account", "duckcatgnaf"), ("review_profile", "coding"), ("fallback_profile", "coding")):
+    for key, default in (("review_account", '""'), ("review_accounts", '""'), ("review_profile", "coding"),
+                         ("fallback_profile", "coding")):
         assert re.search(rf"{key}:\n(?:    .*\n)*?    default: {default}\n", manifest), key
 
 
@@ -332,7 +348,7 @@ def test_the_page_sends_through_supported_apis_only():
     js = (ROOT / "desktop" / "plugin.js").read_text()
     assert "host.composer.submit(" in js and "host.openSession(" in js and "host.newChat(" in js
     assert "'/review-plan'" in js and "'/agent-plan'" in js
-    assert "Work on comments" in js and "Send review as" in js
+    assert "Work on comments" in js and "`Review as ${target}`" in js
     for brittle in ("querySelector", "MutationObserver", "innerHTML", "dispatchEvent", "KeyboardEvent", "localStorage"):
         assert brittle not in js, brittle
     # the review account is chosen from what the backend offers, defaulting to its default
@@ -582,3 +598,115 @@ def test_a_merged_pull_request_is_closed_for_planning(env):
     m.fetch.live["catduck/app#9"] = "closed"  # GitHub reports a merged pull request as closed
     assert not service.agent_plan("catduck/app", 9, mirror=m, origins=book)["ok"]
     assert not service.review_plan("catduck/app", 9, mirror=m, origins=book)["ok"]
+
+
+# --------------------------------------------------------------------------- default reviewer per profile
+
+def pull(author, repo="up/stream", n=3):
+    return ([], [pr_node(repo, n, "Asked of me", author=author)])
+
+
+def test_review_logins_are_parsed_validated_and_unique():
+    conf = {**core.DEFAULTS, "review_account": "Second-Bot", "review_accounts": "alpha, beta  second-bot,bad login!,,gamma"}
+    assert core.review_logins(conf)[:3] == ["Second-Bot", "alpha", "beta"]
+    assert "second-bot" not in core.review_logins(conf)[1:]  # case-insensitive duplicate dropped
+    assert core.review_logins({**core.DEFAULTS, "review_accounts": ["x", "y", "x", "../z"]}) == ["x", "y"]
+    assert core.review_logins(core.DEFAULTS) == []
+    assert len(core.review_logins({**core.DEFAULTS, "review_accounts": [f"u{i}" for i in range(20)]})) == 8
+
+
+def test_multi_account_profile_uses_its_configured_default(tmp_path, monkeypatch):
+    """Another person's setup: their own login plus a configured default reviewer. Nothing here names a person."""
+    conf = {**core.DEFAULTS, "review_account": "second-bot", "review_accounts": "third-bot"}
+    m, book = mirror_with(tmp_path, monkeypatch, conf, pull("outsider"), login="first-user")
+    info = service._accounts(m)
+    assert info["default"] == "second-bot"
+    assert [a["id"] for a in info["accounts"]] == ["second-bot", "third-bot", "first-user"]
+    plan = service.review_plan("up/stream", 3, mirror=m, origins=book)
+    assert plan["ok"] and plan["account"] == "second-bot"  # no request: the configured default
+    m.close()
+
+
+def test_per_pull_request_override(tmp_path, monkeypatch):
+    conf = {**core.DEFAULTS, "review_account": "second-bot", "review_accounts": "third-bot"}
+    m, book = mirror_with(tmp_path, monkeypatch, conf, pull("outsider"), login="first-user")
+    other = service.review_plan("up/stream", 3, account="Third-Bot", mirror=m, origins=book)
+    assert other["ok"] and other["account"] == "third-bot" and other["prompt"].count("third-bot") >= 1
+    own = service.review_plan("up/stream", 3, account="first-user", mirror=m, origins=book)
+    assert own["ok"] and "check that it is first-user" in own["prompt"]
+    unknown = service.review_plan("up/stream", 3, account="not-configured", mirror=m, origins=book)
+    assert not unknown["ok"] and "Choose" in unknown["message"] and "not-configured" not in unknown["message"].split("Choose")[1]
+    # the override is for that request only: the default is unchanged for the next pull request
+    assert service._accounts(m)["default"] == "second-bot"
+    m.close()
+
+
+def test_single_account_is_used_automatically(tmp_path, monkeypatch):
+    m, book = mirror_with(tmp_path, monkeypatch, core.DEFAULTS, pull("outsider"), login="only-user")
+    info = service._accounts(m)
+    assert info["default"] == "" and [a["id"] for a in info["accounts"]] == ["only-user"]
+    plan = service.review_plan("up/stream", 3, mirror=m, origins=book)
+    assert plan["ok"] and plan["account"] == "only-user"
+    m.close()
+
+
+def test_a_single_account_that_opened_the_pull_request_leaves_review_unavailable(tmp_path, monkeypatch):
+    m, book = mirror_with(tmp_path, monkeypatch, core.DEFAULTS, ([pr_node("o/r", 1, "Mine", author="only-user")], []),
+                          login="only-user")
+    out = service.review_plan("o/r", 1, mirror=m, origins=book)
+    assert not out["ok"] and "only-user" in out["message"] and "review_accounts" in out["message"]  # says what to add
+    assert "prompt" not in out
+    m.close()
+
+
+def test_default_that_authored_the_pull_request_falls_to_an_eligible_alternate(tmp_path, monkeypatch):
+    conf = {**core.DEFAULTS, "review_account": "second-bot", "review_accounts": "third-bot"}
+    m, book = mirror_with(tmp_path, monkeypatch, conf, ([pr_node("o/r", 1, "By the default", author="second-bot")], []),
+                          login="first-user")
+    plan = service.review_plan("o/r", 1, mirror=m, origins=book)
+    assert plan["ok"] and plan["account"] == "third-bot" and "second-bot opened it" in plan["message"]
+    assert not service.review_plan("o/r", 1, account="second-bot", mirror=m, origins=book)["ok"]  # never the author
+    m.close()
+
+
+def test_every_account_having_authored_it_explains_why_review_is_unavailable(tmp_path, monkeypatch):
+    conf = {**core.DEFAULTS, "review_account": "second-bot"}
+    m, book = mirror_with(tmp_path, monkeypatch, conf, ([pr_node("o/r", 1, "Mine", author="first-user")], []),
+                          login="first-user")
+    # first-user authored it and is the only token login; second-bot is configured, so it is still eligible here
+    assert service.review_plan("o/r", 1, mirror=m, origins=book)["account"] == "second-bot"
+    m.conf = {**core.DEFAULTS, "review_account": "first-user"}
+    out = service.review_plan("o/r", 1, mirror=m, origins=core.Origins(tmp_path / "other.db"))
+    assert not out["ok"] and "opened it or is not available" in out["message"]
+    m.close()
+
+
+def test_several_eligible_accounts_and_no_default_asks_you_to_choose(tmp_path, monkeypatch):
+    conf = {**core.DEFAULTS, "review_accounts": "alpha, beta"}
+    m, book = mirror_with(tmp_path, monkeypatch, conf, pull("outsider"), login="gamma")
+    out = service.review_plan("up/stream", 3, mirror=m, origins=book)
+    assert not out["ok"] and out["message"] == "Choose alpha or beta or gamma."
+    assert service.review_plan("up/stream", 3, account="beta", mirror=m, origins=book)["account"] == "beta"
+    m.close()
+
+
+def test_choices_come_only_from_settings_and_the_token_login_and_carry_no_credential(tmp_path, monkeypatch):
+    conf = {**core.DEFAULTS, "review_account": "second-bot"}
+    m, book = mirror_with(tmp_path, monkeypatch, conf, pull("outsider"), login="first-user")
+    page = json.dumps(service.items(mirror=m)["review"])
+    assert "t0ken" not in page and "ghp_" not in page and "github_pat_" not in page
+    assert set(json.loads(page)) == {"default", "accounts"}
+    assert all(set(a) == {"id", "kind", "label"} for a in json.loads(page)["accounts"])
+    # the choice logic never reads a credential or a file
+    src = (ROOT / "service.py").read_text().split("def _accounts")[1].split("def review_plan")[0]
+    for forbidden in ("get_secret", "environ", "GITHUB_TOKEN", "open(", "read_text", "bw "):
+        assert forbidden not in src, forbidden
+    m.close()
+
+
+def test_the_review_button_picks_its_account_the_same_way_as_the_server():
+    js = (ROOT / "desktop" / "plugin.js").read_text()
+    assert "function reviewChoices" in js and "function defaultReviewer" in js
+    assert "'As…'" in js and "...(asked ? { account: asked } : {})" in js  # the override is sent only when chosen
+    assert "localStorage" not in js and "sessionStorage" not in js          # nothing about accounts kept in the browser
+    assert "ctx.storage" not in js.split("function PrActions")[1].split("function PullRequest")[0]

@@ -181,15 +181,34 @@ async function runPlan(ctx, path, body) {
   return res.ok
 }
 
+// The accounts that may review this pull request: configured ones, minus whichever opened it.
+function reviewChoices(review, author) {
+  const who = String(author || '').toLowerCase()
+  return (review?.accounts || []).filter(a => a.id.toLowerCase() !== who)
+}
+
+// The account Review uses without being asked: the configured default when it is eligible, the only eligible
+// account, or (when the default opened the pull request) the first eligible alternate. null means "choose".
+function defaultReviewer(review, eligible) {
+  const def = String(review?.default || '').toLowerCase()
+  const byDefault = eligible.find(a => a.id.toLowerCase() === def)
+  if (byDefault) return byDefault
+  if (eligible.length === 1) return eligible[0]
+  return def && eligible.length ? eligible[0] : null
+}
+
 function PrActions({ ctx, pr, review }) {
-  // An account that opened the pull request cannot review it, so it is not offered for this one.
-  const accounts = (review?.accounts || []).filter(a => a.id.toLowerCase() !== String(pr.author || '').toLowerCase())
-  const [choosing, setChoosing] = useState(false)
-  const [account, setAccount] = useState('')
+  // Review is one button. It uses this profile's default reviewer; with one eligible account that account; and
+  // an account that opened the pull request is never offered. A small "As…" picker overrides it for this pull
+  // request only. The server applies the same rule and stays the authority.
+  const eligible = reviewChoices(review, pr.author)
+  const [picking, setPicking] = useState(false)
+  const [override, setOverride] = useState('')
   const [busy, setBusy] = useState(false)
   const [merge, setMerge] = useState(null)
-  const chosen = accounts.some(a => a.id === account) ? account
-    : (accounts.find(a => a.id === review?.default) || accounts[0])?.id || ''
+  const auto = defaultReviewer(review, eligible)
+  const asked = eligible.some(a => a.id === override) ? override : ''
+  const target = asked || auto?.id || ''
   const base = { repo: pr.repo, number: pr.number }
   const run = async (path, body, after) => {
     setBusy(true)
@@ -223,21 +242,22 @@ function PrActions({ ctx, pr, review }) {
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   return jsxs('div', { className: 'agh-actions', children: [
-    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !accounts.length, 'aria-expanded': choosing,
-      title: 'Review this pull request as the review account or as your own login',
-      onClick: () => setChoosing(v => !v), children: 'Review' }),
+    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !eligible.length,
+      title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
+        : target ? `Ask for one review as ${target}. Nothing is posted until the agent does it.` : 'Choose which account reviews',
+      onClick: () => (target ? run('/review-plan', { ...base, ...(asked ? { account: asked } : {}) }, () => setPicking(false))
+        : setPicking(true)),
+      children: target ? `Review as ${target}` : 'Review' }),
+    eligible.length > 1 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, 'aria-expanded': picking,
+      title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'As…' }),
     pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
       title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings',
       onClick: () => run('/agent-plan', base), children: 'Work on comments' }),
     (pr.mine || pr.in_my_repos) && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
       title: 'Merge it, only when CI is green on its current head, it is approved and nothing is unresolved',
       onClick: startMerge, children: 'Merge' }),
-    choosing && jsx(SegmentedControl, { value: chosen, onChange: setAccount,
-      options: accounts.map(a => ({ id: a.id, label: a.label })) }),
-    choosing && jsx(Button, { size: 'sm', disabled: busy || !chosen,
-      title: `Ask for one review as ${chosen}. Nothing is posted until the agent does it.`,
-      onClick: () => run('/review-plan', { ...base, account: chosen }, () => setChoosing(false)),
-      children: `Send review as ${chosen}` }),
+    picking && eligible.length > 1 && jsx(SegmentedControl, { value: target, onChange: id => { setOverride(id) },
+      options: eligible.map(a => ({ id: a.id, label: a.id })) }),
     merge && jsx(ConfirmDialog, { open: true, destructive: true, onClose: () => setMerge(null), onConfirm: confirmMerge,
       title: `Merge ${pr.repo}#${pr.number}?`, confirmLabel: `Merge (${merge.method})`, busyLabel: 'Merging',
       description: `${merge.title} into ${merge.base || 'the base branch'}, at ${merge.head.slice(0, 8)}. ` +

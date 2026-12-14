@@ -24,7 +24,7 @@ The GitHub bell turned out to be a second inbox nobody checks. This puts it on t
 
 Open pull requests (in the inbox and under PRs waiting) carry three buttons. All three are user invoked; nothing runs on its own.
 
-- **Review.** Pick the account, then *Send review as …*. The default is the dedicated review account (`review_account`, default `duckcatgnaf`); the other choice is this profile's own GitHub login, shown once the first poll has seen it. The page asks the profile in `review_profile` (default `coding`) to run one review of the current head as that account, through the review procedure that profile already has. This plugin never stores or sends the review account's credential and never posts to GitHub itself; the prompt tells the agent not to approve, request changes, merge, push or print a token. Whichever account opened the pull request is refused (and not offered) for that pull request, since GitHub does not let an author review their own, and a repeat within 30 seconds is ignored. Review and Work on comments also ask GitHub whether the pull request is still open at that moment (one read), and refuse when it is closed, merged or the answer is unavailable.
+- **Review** is one button, **Review as `<login>`**. It asks the profile in `review_profile` (default `coding`) to run one review of the current head as that GitHub login, through the review procedure that profile already has. Which login: the profile's default reviewer (`review_account`) when set; the only available account when there is just one; and, when the default opened the pull request, the first eligible alternate. **As…** appears when more than one account is eligible and overrides the choice for that pull request only. An account that opened the pull request is never offered or used, since GitHub does not let an author review their own; when no configured account can review it, the button is off and says why. The accounts offered come only from this profile's settings (`review_account`, `review_accounts`) plus the login of the profile's own `GITHUB_TOKEN`. This plugin never stores or sends a credential, in the page or the backend, and never posts to GitHub itself; the prompt tells the agent not to approve, request changes, merge, push or print a token. A repeat within 30 seconds is ignored, and Review and Work on comments first ask GitHub whether the pull request is still open (one read), refusing when it is closed, merged or the answer is unavailable.
 - **Work on comments** (your own pull requests). Sends the agent a prompt to read the latest review and open threads, fix valid findings with a test, push to the pull request's own branch (merging the base in, never rebasing or force pushing) and reply with evidence otherwise. It goes to **the Hermes session that opened the pull request**: a `post_tool_call` hook notes the session when a successful `gh pr create` prints the new pull request's URL. When no session is recorded (a pull request opened by hand or before this version, a missing or damaged record) or the session can no longer be opened, it goes to a new chat in `fallback_profile` (default `coding`).
 - **Merge** (your pull requests and ones in your repositories). It reads the pull request live from GitHub and opens a confirmation only when all of these hold on the exact current head: open and not a draft, CI green on that head, approved, no unresolved review thread, and GitHub reports the branch protection satisfied (merge state clean). Confirming calls GitHub's normal merge endpoint pinned to that head with `merge_method` (default `squash`), so branch protection applies as for anyone, a push after you confirmed makes GitHub refuse, and there is no admin or auto-merge path. Anything the page cannot verify counts as not ready.
 
@@ -53,6 +53,15 @@ Needs Hermes Agent and Hermes Desktop 1.0 or newer.
 - **Agent half:** `hermes plugins update advanced-github`, then restart the gateway.
 - **Desktop half:** Desktop has no Update button for pages installed from Git. Run **Install from Git** again with the same repository and check **force reinstall**. The page reloads by itself.
 
+### Choosing who reviews
+
+Set this per profile; nothing is built in.
+
+- **One account** (the default): leave both settings empty. Review uses the login of the profile's `GITHUB_TOKEN`.
+- **A dedicated review account**: set `review_account` to its login, for example `hermes config set plugins.entries.advanced-github.settings.review_account <login>` or under Settings ▸ Plugins ▸ Advanced GitHub. The agent in `review_profile` must already be able to review as that login (its credential lives in that profile's own secret store, not here).
+- **Several**: also set `review_accounts` to the other logins, comma separated. The default is used unless it opened the pull request; **As…** picks another for one pull request.
+- Two people can set up the same plugin differently: each profile's settings decide, so one profile can default to a dedicated reviewer and another to a different one, with no change to the plugin.
+
 ## Configure
 
 The **Settings** button in the page header opens a settings screen with **Back**, **Save** and **Cancel**: the pop-up choices are staged and written only by Save, Cancel discards them, and Back asks before dropping unsaved edits. The main page keeps its view and category while it is open. The token and the profile's settings below are shown there read only; **Edit in Settings** opens Hermes' own form for them (Settings ▸ Plugins ▸ Advanced GitHub), where the token is set as a secret. `hermes plugins config advanced-github` does the same from a terminal.
@@ -65,7 +74,8 @@ Stored under `plugins.entries.advanced-github.settings`:
 | `poll_seconds` | `60` | how often to ask GitHub; never below 60 or GitHub's `X-Poll-Interval` |
 | `max_threads` | `100` | newest notification threads mirrored (50 to 1000) |
 | `shared_mirror` | `false` | `true` keeps the mirror under the root home, shared with every profile that also sets it |
-| `review_account` | `duckcatgnaf` | the dedicated account the Review action defaults to (a login, never a credential) |
+| `review_account` | empty | this profile's default reviewer: a GitHub login (never a credential). Empty means the profile's own login is the only choice |
+| `review_accounts` | empty | more reviewer logins this profile may review as, comma separated (up to 8); shown under **As…** |
 | `review_profile` | `coding` | the profile a Review request is sent to |
 | `fallback_profile` | `coding` | where Work on comments goes when no session is recorded for the pull request |
 | `merge_method` | `squash` | `squash`, `merge` or `rebase`, used by Merge |

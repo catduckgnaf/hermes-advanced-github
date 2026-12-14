@@ -43,9 +43,14 @@ config_schema:
     default: false
   review_account:
     type: string
-    label: Review account (default)
-    description: The dedicated GitHub account the Review action uses by default. The other choice is this profile's own GitHub login. No credential is stored here; the agent that runs the review uses the one it already has.
-    default: duckcatgnaf
+    label: Default reviewer login
+    description: The GitHub login the Review button uses by default in this profile (for example your dedicated review account). Leave empty to use only this profile's own login. A login only, never a credential; the agent that runs the review uses the one it already has.
+    default: ""
+  review_accounts:
+    type: string
+    label: More reviewer logins
+    description: Other GitHub logins this profile may review as, comma separated. They appear under "As…" on a pull request. This profile's own login is always offered too.
+    default: ""
   review_profile:
     type: string
     label: Profile that runs reviews
