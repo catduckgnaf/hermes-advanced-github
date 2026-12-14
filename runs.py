@@ -96,7 +96,10 @@ class Runs:
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     last = db.execute("SELECT * FROM run WHERE key=? ORDER BY attempt DESC LIMIT 1", (key,)).fetchone()
-                    unsent = last and not last["admission_id"] and now - last["updated_at"] >= UNSENT
+                    # Claimed for sending but never reported as admitted: the gateway may have it, so only the long
+                    # silence below closes it, never the short unsent window (a retry could send it twice).
+                    unsent = (last and not last["admission_id"] and not last["sending"]
+                              and now - last["updated_at"] >= UNSENT)
                     if last and last["state"] in ACTIVE and (unsent or now - last["updated_at"] >= STALE):
                         self._settle(db, last["id"], "failed", "It never reached the gateway." if unsent
                                      else "No answer from the run for hours; closed.", now)
@@ -195,20 +198,30 @@ class Runs:
     def cancel(self, rid: Any, now: Optional[float] = None) -> Optional[dict]:
         """The user asked to cancel. A run the page has not started sending (no claim, no admission) is cancelled here
         and the page stops before sending; one it is sending or has sent is marked ``cancel_requested`` and stays as
-        it is until the gateway says it ended, so the row never claims a cancellation that did not happen."""
+        it is until the gateway says it ended, so the row never claims a cancellation that did not happen. The read,
+        the decision and the write are one transaction, the same lock the page's claim for sending takes, so a claim
+        and a cancel are ordered: whichever lands second sees the other."""
         now = time.time() if now is None else now
-        row = self.get(rid)
-        if not row or row["state"] in TERMINAL:
-            return row
-        if not row["admission_id"] and not row["sending"]:
-            return self.report(rid, "cancelled", "Cancelled before it was sent.", now=now)
         try:
             with closing(self._open()) as db:
-                db.execute("UPDATE run SET cancel_requested=1, updated_at=? WHERE id=? AND state IN ('queued','running')",
-                           (now, row["id"]))
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    row = db.execute("SELECT * FROM run WHERE id=?", (str(rid),)).fetchone()
+                    if not row or row["state"] in TERMINAL:
+                        db.execute("ROLLBACK")
+                        return dict(row) if row else None
+                    if not row["admission_id"] and not row["sending"]:
+                        self._settle(db, row["id"], "cancelled", "Cancelled before it was sent.", now)
+                    else:
+                        db.execute("UPDATE run SET cancel_requested=1, updated_at=? WHERE id=?", (now, row["id"]))
+                    row = db.execute("SELECT * FROM run WHERE id=?", (row["id"],)).fetchone()
+                    db.execute("COMMIT")
+                    return dict(row)
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
         except (sqlite3.Error, OSError):
             return None
-        return self.get(rid)
 
     # ------------------------------------------------------------------ reading
 

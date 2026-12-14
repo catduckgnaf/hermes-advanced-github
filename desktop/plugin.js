@@ -221,6 +221,12 @@ function fromReceipt(rec, cancelRequested) {
   return ['failed', 'The gateway lost track of the run.']
 }
 
+// Losing contact with the gateway says nothing about how the run is going: the run stays open (no Failed, so no
+// Retry that could send it twice) and the page keeps asking, backing off, and again after a reload. The note is
+// written once per loss, so a long outage does not keep the record fresh and the six-hour silence rule can still
+// close a run the gateway is never heard from again.
+const LOST = 'Lost contact with the gateway; still checking how the run is going.'
+
 async function follow(ctx, run, release) {
   if (driving.has(run.id) || !run.admission_id || !run.session_id) {
     release?.()
@@ -228,19 +234,35 @@ async function follow(ctx, run, release) {
   }
   driving.add(run.id)
   let free = release
+  let shown = run.detail === LOST
+  const lost = async () => {
+    if (!shown) await report(ctx, run.id, { detail: LOST })
+    shown = true
+  }
   try {
     const route = await routeFor(run.profile)
     free = free || await hold(route)
+    let misses = 0
     for (let n = 0; n < 3000; n++) {
-      const rec = await host.requestProfile(route, 'prompt.receipt', { session_id: run.session_id, admission_id: run.admission_id })
+      let rec
+      try {
+        rec = await host.requestProfile(route, 'prompt.receipt', { session_id: run.session_id, admission_id: run.admission_id })
+      } catch {
+        misses++
+        await lost()
+        await wait(ctx, POLL_RUN_MS * Math.min(misses, 15))
+        continue
+      }
+      misses = 0
+      shown = false
       const [state, detail] = fromReceipt(rec, run.cancel_requested)
       const now = await report(ctx, run.id, { state, detail })
       if (state !== 'queued' && state !== 'running') return
       if (now?.run && now.run.state !== state) return
       await wait(ctx, POLL_RUN_MS)
     }
-  } catch (err) {
-    await report(ctx, run.id, { state: 'failed', detail: `Lost contact with the run: ${err?.message || 'error'}` })
+  } catch {
+    await lost()   // no route to the profile right now: left open, picked up again on the next refresh
   } finally {
     driving.delete(run.id)
     free?.()

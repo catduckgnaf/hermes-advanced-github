@@ -109,6 +109,28 @@ def test_a_cancel_after_the_claim_for_sending_only_asks_and_the_gateway_settles_
     assert claimed["state"] == "cancelled"
 
 
+def test_cancel_decides_on_the_record_as_it_stands_inside_its_own_transaction(tmp_path, monkeypatch):
+    # The page's claim lands after anything the cancel could have read earlier: the cancel must see the claim and
+    # only ask, never settle the run as Cancelled while the prompt is about to be submitted.
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("review", "o/r", 3, A, now=1)
+    stale = runs.get(run["id"])
+    runs.report(run["id"], detail="Sending.", sending=True, now=2)
+    monkeypatch.setattr(runs, "get", lambda rid: dict(stale))     # an outdated read must not drive the decision
+    row = runs.cancel(run["id"], now=3)
+    assert row["state"] == "queued" and row["cancel_requested"] == 1 and row["sending"] == 1
+    assert runs.report(run["id"], "running", "Sent.", "coding", "s1", "adm1", now=4)["state"] == "running"
+
+
+def test_a_run_claimed_for_sending_is_not_closed_by_the_unsent_window(tmp_path):
+    # Claimed but never reported admitted: the gateway may have it, so a retry must not open a second run soon.
+    runs = runbook.Runs(tmp_path / "r.db")
+    _, run = runs.start("review", "o/r", 4, A, now=0)
+    runs.report(run["id"], detail="Sending.", sending=True, now=1)
+    assert runs.start("review", "o/r", 4, A, now=runbook.UNSENT + 10)[0] == "active"
+    assert runs.start("review", "o/r", 4, A, now=runbook.STALE + 10)[0] == "retry"
+
+
 def test_cancel_before_sending_settles_here_and_after_sending_waits_for_the_gateway(tmp_path):
     runs = runbook.Runs(tmp_path / "r.db")
     _, unsent = runs.start("review", "o/r", 1, A, now=1)
@@ -360,6 +382,7 @@ const reset = (over = {}) => {
   host.requestProfile = async (route, method, params) => {
     calls.push([method, params, route.profile])
     if (scripted.fail[method]) throw new Error(scripted.fail[method])
+    if (scripted.failTimes?.[method] > 0) { scripted.failTimes[method]--; throw new Error('socket closed') }
     if (method === 'runtime.describe') return { capabilities: scripted.capabilities }
     if (method === 'session.create') return { session_id: 'hidden-1' }
     if (method === 'session.resume') return { session_id: params.session_id }
@@ -469,8 +492,20 @@ out.followCancelRequested = await follow([{ status: 'terminal', outcome: 'interr
 out.followUnknown = await follow([{ status: 'unknown' }])
 reset({ receipts: [{ status: 'started' }], fail: { 'prompt.receipt': 'socket closed' } }); hang = false
 await __t.follow(ctx(), run({ id: 'lost', session_id: 's', admission_id: 'adm-1', profile: 'coding' }))
-out.followLost = reports().map(r => [r.state, r.detail])
+out.followLost = reports().map(r => [r.state ?? null, r.detail])
+out.followLostReceipts = methods().filter(m => m === 'prompt.receipt').length
 out.followReleased = methods().filter(m => m === 'retain' || m === 'release'); hang = true
+// Contact comes back: the receipt, not the outage, settles the run.
+reset({ receipts: [{ status: 'started' }, { status: 'terminal', outcome: 'completed' }], failTimes: { 'prompt.receipt': 3 } }); hang = false
+await __t.follow(ctx(), run({ id: 'back', session_id: 's', admission_id: 'adm-1', profile: 'coding' })); hang = true
+out.followBack = reports().map(r => [r.state ?? null, r.detail])
+// No route to the profile right now: left open, noted once; a run already showing the note is not touched again.
+reset({ routes: [] })
+await __t.follow(ctx(), run({ id: 'noroute', session_id: 's', admission_id: 'adm-1', profile: 'coding' }))
+out.followNoRoute = reports().map(r => [r.state ?? null, r.detail])
+reset({ routes: [] })
+await __t.follow(ctx(), run({ id: 'noroute2', session_id: 's', admission_id: 'adm-1', profile: 'coding', detail: out.followNoRoute[0]?.[1] }))
+out.followNoRouteAgain = reports().length
 
 // ---- cancel: through the gateway's interrupt, never a claim the gateway did not make -------------------------------
 reset({ receipts: [{ status: 'terminal', outcome: 'cancelled' }],
@@ -636,7 +671,12 @@ def test_status_follows_the_gateway_receipt_to_each_end_state(page):
     assert [s for s, _ in page["followCancelled"]] == ["running", "cancelled"]
     assert [s for s, _ in page["followCancelRequested"]] == ["cancelled"]
     assert [s for s, _ in page["followUnknown"]] == ["failed"]
-    assert page["followLost"][-1][0] == "failed" and "socket closed" in page["followLost"][-1][1]
+    # Losing contact is not an outcome: no Failed (which would allow a duplicate Retry), one note, and polling goes on.
+    assert all(s is None for s, _ in page["followLost"]) and len(page["followLost"]) == 1
+    assert "Lost contact" in page["followLost"][0][1] and page["followLostReceipts"] == 3000
+    assert page["followBack"][0][0] is None and "Lost contact" in page["followBack"][0][1]
+    assert [s for s, _ in page["followBack"][1:]] == ["running", "completed"]
+    assert page["followNoRoute"] == [[None, page["followLost"][0][1]]] and page["followNoRouteAgain"] == 0
     assert page["followReleased"].count("retain") == page["followReleased"].count("release") == 1
 
 
