@@ -427,6 +427,47 @@ def test_work_stops_after_the_configured_number_of_rounds(tmp_path, monkeypatch)
     assert last["state"] == "skipped" and "person decides" in last["detail"]
 
 
+def test_work_cap_holds_when_the_head_already_has_a_waiting_row(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "work", auto_work_rounds=1)
+    env.book.record(REPO, 7, "sess-1", "", "coding")
+    first = "1" * 40
+    env.fake.nodes = [pr_node(head=first, reviews=[("duckcatgnaf", "CHANGES_REQUESTED", first)])]
+    env.tick()
+    for plan in env.led.claim_queued({REPO}, env.clock["now"]):
+        env.led.ack(plan["key"], True, "Sent.", env.clock["now"])
+    assert env.led.rounds(REPO, 7) == 1
+    second = "2" * 40
+    env.fake.nodes = [pr_node(head=second)]                         # no review yet: a waiting row for the new head
+    assert env.tick()["queued"] == []
+    assert [r["state"] for r in env.rows("work") if r["head"] == "2" * 8] == ["waiting"]
+    env.fake.nodes = [pr_node(head=second, reviews=[("duckcatgnaf", "CHANGES_REQUESTED", second)])]
+    assert env.tick()["queued"] == []                               # the cap still applies over the waiting row
+    row = [r for r in env.rows("work") if r["head"] == "2" * 8][0]
+    assert row["state"] == "skipped" and "person decides" in row["detail"]
+    assert env.led.rounds(REPO, 7) == 1
+
+
+def test_queued_sends_of_a_paused_step_are_not_claimed_while_another_step_stays_active(tmp_path):
+    led = auto.Ledger(tmp_path / "s.db")
+    for n in range(1, 11):                                          # older work sends for a step that is now paused
+        assert led.queue(REPO, n, f"{n:040x}", "work", {}, "queued", 100 + n)
+    assert led.queue(REPO, 50, HEAD, "own-review", {}, "queued", 500)
+    got = led.claim_queued({REPO: {"own-review"}}, 1000)
+    assert [(p["number"], p["step"]) for p in got] == [(50, "own-review")]
+    assert led.claim_queued({REPO: {"own-review"}}, 1000) == []     # the paused step's rows stay queued
+    assert led.claim_queued({REPO: set()}, 1000) == []
+    assert len(led.claim_queued({REPO: {"work"}}, 1000)) == 3       # resumed: they are handed out again
+
+
+def test_next_plans_hands_out_only_active_steps(tmp_path, monkeypatch):
+    env = make(tmp_path, monkeypatch, "own-review+work", auto_review_released=REPO, auto_paused=f"{REPO}:work")
+    assert env.led.queue(REPO, 3, OLD, "work", {}, "queued", 1)
+    assert env.led.queue(REPO, 4, OLD, "own-review", {}, "queued", 2)
+    env.fake.nodes = []
+    seen = {p["step"] for p in auto.next_plans(env.m, env.led, env.book)["plans"]}
+    assert seen <= {"own-review"} and env.led.get(REPO, 3, OLD, "work")["state"] == "queued"
+
+
 def test_drafts_are_left_alone(tmp_path, monkeypatch):
     env = make(tmp_path, monkeypatch, "own-review+work+merge", auto_review_released=REPO)
     env.fake.nodes = [pr_node(draft=True, reviews=[approved()])]

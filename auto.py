@@ -113,22 +113,35 @@ class Ledger:
             return True
         return self._txn(go)
 
-    def claim_queued(self, repos: set, now, limit: int = 3) -> list:
-        """Hand queued sends to one caller. In flight longer than ``AUTO_STALE`` becomes ``unconfirmed``: the prompt
+    def claim_queued(self, repos, now, limit: int = 3) -> list:
+        """Hand queued sends to one caller. ``repos`` is a set of repositories (every step) or a mapping of repository
+        to the steps that are active for it. In flight longer than ``AUTO_STALE`` becomes ``unconfirmed``: the prompt
         may or may not have been sent, so it is not sent again by itself. Each returned row is now ``claimed``."""
         def go(db):
             db.execute("UPDATE auto SET state='unconfirmed', detail='Interrupted before it was confirmed; not sent "
                        "again automatically. Use the button if it is still needed.' WHERE state='claimed' AND ? - at >= ? "
                        "AND step IN ('own-review','work')", (now, core.AUTO_STALE))
-            # Filter by repository in the query itself: queued rows of paused or removed repositories stay queued,
-            # so a limit applied before the filter would let them fill every selection and starve active ones.
-            names = sorted(repos)
+            # Filter by repository and step in the query itself: queued rows of paused or removed repositories, and of
+            # a paused step in a repository that stays active, remain queued, so a limit applied before the filter
+            # would let them fill every selection and starve active ones. A plain set of repositories means every step.
+            allowed = {r: (set(v) if v is not None else None) for r, v in
+                       (repos.items() if isinstance(repos, dict) else ((r, None) for r in repos))}
+            clauses, args = [], []
+            for name in sorted(allowed):
+                steps = allowed[name]
+                if steps is None:
+                    clauses.append("repo=?")
+                    args.append(name)
+                elif steps:
+                    names = sorted(steps)
+                    clauses.append(f"(repo=? AND step IN ({','.join('?' * len(names))}))")
+                    args += [name, *names]
             rows = db.execute("SELECT key, repo, number, head, step, plan FROM auto WHERE state='queued' "
-                              f"AND repo IN ({','.join('?' * len(names))}) ORDER BY at LIMIT ?",
-                              (*names, limit * 4)).fetchall() if names else []
+                              f"AND ({' OR '.join(clauses)}) ORDER BY at LIMIT ?",
+                              (*args, limit * 4)).fetchall() if clauses else []
             out = []
             for key, repo, number, head, step, plan in rows:
-                if repo not in repos or len(out) >= limit:
+                if len(out) >= limit:
                     continue
                 db.execute("UPDATE auto SET state='claimed', at=?, attempts=attempts+1 WHERE key=? AND state='queued'",
                            (now, key))
@@ -397,8 +410,7 @@ def _handle(m, led: Ledger, book: core.Origins, repo: str, steps: list, entry: d
 
     if "work" in steps:
         origin = book.lookup(repo, n)
-        existing = led.get(repo, n, head, "work")
-        capped = led.rounds(repo, n) >= core.auto_work_rounds(m.conf) and (not existing or existing["state"] == "skipped")
+        capped = led.rounds(repo, n) >= core.auto_work_rounds(m.conf)
         if not others:
             mark("work", "waiting", "No review on this head yet.")
         elif not blocking:
@@ -502,7 +514,7 @@ def next_plans(m: core.Mirror, ledger: Optional[Ledger] = None, origins: Optiona
         run_pass(m, led, origins)
     except core.GitHubError:
         pass
-    active = {k for k, e in cfg.items() if core.auto_active(e)}
+    active = {k: set(core.auto_active(e)) for k, e in cfg.items() if core.auto_active(e)}
     now = m.clock()
     plans = [p for p in led.claim_queued(active, now)
              if verify_plan(m, led, p["repo"], p["number"], p["head"], p["key"], now)]
