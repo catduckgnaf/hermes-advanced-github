@@ -41,6 +41,11 @@ config_schema:
     label: Share one mirror across profiles
     description: Off keeps this profile's GitHub mirror in its own home. On uses one mirror under the root home, shared with every profile that also turns this on.
     default: false
+  ignored_repositories:
+    type: string
+    label: Ignored repositories
+    description: Comma or space separated owner/repo names to hide from this profile's inbox and pull request views. Empty by default. Hidden repositories are not changed on GitHub.
+    default: ""
   review_account:
     type: string
     label: Default reviewer login

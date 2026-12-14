@@ -91,7 +91,8 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
 
 
 LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
-          "shared_mirror": "Share one mirror across profiles", "review_account": "Default reviewer login", "review_accounts": "More reviewer logins",
+          "shared_mirror": "Share one mirror across profiles", "ignored_repositories": "Ignored repositories",
+          "review_account": "Default reviewer login", "review_accounts": "More reviewer logins",
           "review_profile": "Profile that runs reviews", "fallback_profile": "Profile for pull requests Hermes did not open",
           "merge_method": "Merge method", "auto_repos": "Automation: repositories and steps",
           "auto_paused": "Automation: paused", "auto_work_rounds": "Automation: most rounds of work per pull request",
