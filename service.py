@@ -154,10 +154,10 @@ def choose_reviewer(info: dict, author: Any, requested: Any = None) -> tuple[Opt
     default = next((a for a in eligible if a["id"].lower() == str(info.get("default") or "").lower()), None)
     if default:
         return default, ""
-    if len(eligible) == 1:
-        return eligible[0], ""
-    if info.get("default"):  # the configured default opened it: an eligible alternate stands in
-        return eligible[0], f"{info['default']} opened it, so {eligible[0]['id']} is used."
+    # The configured default (if any) is not eligible, so it opened the pull request: say who stands in.
+    note = f"{info['default']} opened it, so {eligible[0]['id']} is used." if info.get("default") else ""
+    if len(eligible) == 1 or info.get("default"):
+        return eligible[0], note
     return None, "Choose " + " or ".join(a["id"] for a in eligible) + "."
 
 
