@@ -159,7 +159,7 @@ def review_plan(repo: Any, number: Any, account: Optional[str] = None, mirror: O
         chosen = next((a for a in info["accounts"] if a["id"].lower() == str(account or info["default"]).lower()), None)
         if not chosen:
             return {"ok": False, "message": "Choose " + " or ".join(a["id"] for a in info["accounts"]) + "."}
-        if chosen["kind"] == "review" and (pr.get("author") or "").lower() == chosen["id"].lower():
+        if (pr.get("author") or "").lower() == chosen["id"].lower():
             return {"ok": False, "message": f"{chosen['id']} opened this pull request, so it cannot review it."}
         if not (origins or core.Origins()).claim(f"review:{repo}#{pr['number']}:{chosen['id'].lower()}"):
             return {"ok": False, "message": "That review was requested a moment ago."}

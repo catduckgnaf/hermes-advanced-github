@@ -114,7 +114,7 @@ function Thread({ ctx, t, act, busy, review }) {
         onClick: () => send('mute'), children: 'Unsubscribe' })
     ] }),
     t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review,
-      pr: { repo: t.pr.repo, number: t.pr.number, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos } })
+      pr: { repo: t.pr.repo, number: t.pr.number, author: t.pr.author, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos } })
   ] })
 }
 
@@ -176,12 +176,14 @@ async function runPlan(ctx, path, body) {
 }
 
 function PrActions({ ctx, pr, review }) {
-  const accounts = review?.accounts || []
+  // An account that opened the pull request cannot review it, so it is not offered for this one.
+  const accounts = (review?.accounts || []).filter(a => a.id.toLowerCase() !== String(pr.author || '').toLowerCase())
   const [choosing, setChoosing] = useState(false)
   const [account, setAccount] = useState('')
   const [busy, setBusy] = useState(false)
   const [merge, setMerge] = useState(null)
-  const chosen = account || review?.default || ''
+  const chosen = accounts.some(a => a.id === account) ? account
+    : (accounts.find(a => a.id === review?.default) || accounts[0])?.id || ''
   const base = { repo: pr.repo, number: pr.number }
   const run = async (path, body, after) => {
     setBusy(true)
@@ -251,7 +253,7 @@ function PullRequest({ ctx, pr, review }) {
             .filter(Boolean).join(' · ') })
         ] })
       ] }),
-    pr.state === 'open' && jsx(PrActions, { ctx, review, pr: { repo: pr.repo, number: pr.number, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
+    pr.state === 'open' && jsx(PrActions, { ctx, review, pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
   ] })
 }
 

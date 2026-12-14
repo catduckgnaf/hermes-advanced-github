@@ -74,6 +74,18 @@ def test_the_review_account_cannot_review_its_own_pull_request(tmp_path, monkeyp
     m.close()
 
 
+def test_neither_account_can_review_its_own_pull_request(env):
+    """The author is refused whichever account is chosen, the default review account or this profile's login."""
+    m, book, _ = env
+    out = service.review_plan("catduck/app", 7, account="catduck", mirror=m, origins=book)  # opened by catduck
+    assert not out["ok"] and "catduck opened this pull request" in out["message"]
+    assert not service.review_plan("catduck/app", 7, account="CATDUCK", mirror=m, origins=book)["ok"]
+    # the refusal happens before the double-click guard, so it does not use up a later valid request
+    assert service.review_plan("catduck/app", 7, mirror=m, origins=book)["ok"]  # default account is not the author
+    # someone else's pull request can still be reviewed as the current login
+    assert service.review_plan("up/stream", 3, account="catduck", mirror=m, origins=book)["ok"]
+
+
 def test_review_account_setting_is_validated(env):
     m, _, _ = env
     m.conf = {**core.DEFAULTS, "review_account": "not a login!"}
@@ -320,6 +332,7 @@ def test_the_page_sends_through_supported_apis_only():
         assert brittle not in js, brittle
     # the review account is chosen from what the backend offers, defaulting to its default
     assert "review?.default" in js
+    assert "pr.author" in js.split("function PrActions")[1].split("const run")[0]  # the author's account is not offered
     # no credential is read or sent from the page
     assert not re.search(r"(?i)\b(token|authorization|ghp_|github_pat_)\b", js.split("const SETTINGS_KEY")[0].split("function PrActions")[1])
 
