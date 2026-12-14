@@ -431,7 +431,7 @@ out.noApiForeground = foreground(); host.requestProfile = sdk
 // ---- a cancel that lands while the run is starting is honored at every step before and after admission ----------
 for (const at of [1, 2, 3]) {
   reset({ cancelOn: at })
-  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
+  const res = await launch(ctx(), { run: run({ id: `cx${at}` }), plan: plan({ type: 'profile', profile: 'coding' }) })
   out[`cancelAt${at}`] = { ok: res.ok, cancelled: !!res.cancelled, methods: methods().filter(m => !['retain', 'release'].includes(m)),
     failedReports: reports().filter(r => r.state === 'failed').length, foreground: foreground(), released: methods().includes('release'),
     claims: reports().filter(r => r.sending === true).length, endStates: reports().filter(r => r.state && r.state !== 'running').map(r => r.state) }
@@ -442,7 +442,7 @@ for (const [name, receipts, fail] of [['cancelledByGateway', [{ status: 'termina
   ['finishedAnyway', [{ status: 'terminal', outcome: 'completed' }], {}],
   ['cancelRefused', [{ status: 'terminal', outcome: 'completed' }], { 'prompt.cancel': 'refused' }]]) {
   reset({ cancelOn: 3, receipts, fail }); hang = false
-  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) }); hang = true
+  const res = await launch(ctx(), { run: run({ id: `cy-${name}` }), plan: plan({ type: 'profile', profile: 'coding' }) }); hang = true
   out[name] = { ok: res.ok, note: res.note, methods: methods().filter(m => !['retain', 'release'].includes(m)),
     endStates: reports().filter(r => r.state && r.state !== 'running').map(r => r.state), cancelRequested: reports().at(-1)?.state }
 }
