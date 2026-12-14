@@ -436,6 +436,7 @@ import { host, queryClient } from './sdk.mjs'
 const out = {}
 const FORBIDDEN = ['composer', 'newChat', 'navigate']
 let calls, notes, restCalls, scripted
+const unscoped = []   // every session or prompt call, across all scenarios, that did not name its profile
 const reset = (over = {}) => {
   calls = []; notes = []; restCalls = []
   scripted = { receipts: [{ status: 'started' }], capabilities: ['durable-admission-v1', 'event-replay-v1'], routes: [{ connectionId: 'c1', mode: 'local', profile: 'coding', targetProfile: 'coding' },
@@ -450,6 +451,7 @@ const reset = (over = {}) => {
   host.retainProfile = async () => { calls.push(['retain']); return () => calls.push(['release']) }
   host.requestProfile = async (route, method, params) => {
     calls.push([method, params, route.profile])
+    if (/^(session|prompt)\./.test(method) && params?.profile !== route.profile) unscoped.push([method, params?.profile, route.profile])
     if (scripted.fail[method]) throw new Error(scripted.fail[method])
     if (scripted.failTimes?.[method] > 0) { scripted.failTimes[method]--; throw new Error('socket closed') }
     if (method === 'runtime.describe') return { capabilities: scripted.capabilities }
@@ -635,6 +637,7 @@ out.openedAfterClick = host.opened
 reset()
 await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
 out.sentText = JSON.stringify([calls, restCalls])
+out.unscoped = unscoped
 console.log(JSON.stringify(out))
 """
 
@@ -674,6 +677,13 @@ def page(tmp_path_factory):
 
 
 @needs_node
+def test_every_session_and_prompt_call_names_the_profile_it_is_for(page):
+    # One connection can serve several profiles, and the gateway scopes a call by its profile field. Every session
+    # and prompt call in every scenario (start, fallback, follow, cancel during and after sending) must carry the
+    # profile of the route it goes to, or it would reach another profile's sessions.
+    assert page["unscoped"] == []
+
+
 def test_review_runs_through_a_hidden_session_without_any_foreground_call(page):
     assert page["review"]["ok"] is True and page["reviewForeground"] == 0
     names = [c[0] for c in page["reviewCalls"]]

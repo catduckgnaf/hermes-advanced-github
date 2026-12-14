@@ -157,6 +157,13 @@ async function hold(route) {
   return () => {}
 }
 
+// Every session and prompt call goes through here, so none can leave out the profile: on a connection that serves
+// several profiles, the gateway scopes the call by this field, and without it the call would reach the wrong one.
+function ask(route, profile, method, params) {
+  if (!profile) throw new Error(`No profile for ${method}.`)
+  return host.requestProfile(route, method, { ...params, profile })
+}
+
 // Feature detection from the gateway's own capability list, never by trying and seeing.
 async function detach(route) {
   let info
@@ -189,7 +196,7 @@ async function stillWanted(ctx, run, claim = false) {
 // The session to submit to: the recorded one when the gateway can still use it, else a hidden session in the
 // fallback profile. Both stay in the background; the fallback is reported on the row.
 async function startOn(ctx, route, profile, run, prompt, session) {
-  const req = (r, method, params) => host.requestProfile(r, method, { profile, ...params })
+  const req = (r, method, params) => ask(r, profile, method, params)
   await stillWanted(ctx, run)
   let sid = session
   if (sid) {
@@ -264,7 +271,7 @@ async function follow(ctx, run, release) {
     for (let n = 0; n < 3000; n++) {
       let rec
       try {
-        rec = await host.requestProfile(route, 'prompt.receipt', { session_id: run.session_id, admission_id: run.admission_id })
+        rec = await ask(route, run.profile, 'prompt.receipt', { session_id: run.session_id, admission_id: run.admission_id })
       } catch {
         misses++
         await lost()
@@ -339,7 +346,7 @@ async function launch(ctx, started) {
       // The record stays open and the gateway's receipt decides how it ended, so a refused cancel or a prompt that
       // finished anyway is never shown as Cancelled.
       try {
-        await host.requestProfile(live, 'prompt.cancel', { profile: used, session_id: where.session_id, admission_id: where.admission_id })
+        await ask(live, used, 'prompt.cancel', { session_id: where.session_id, admission_id: where.admission_id })
       } catch { /* the receipt below says what really happened */ }
       if (over) {
         release?.()
@@ -402,7 +409,7 @@ async function cancelRun(ctx, run) {
   if (!now || now.state === 'cancelled' || !now.admission_id) return
   try {
     const route = await routeFor(now.profile)
-    await host.requestProfile(route, 'prompt.cancel', { session_id: now.session_id, admission_id: now.admission_id })
+    await ask(route, now.profile, 'prompt.cancel', { session_id: now.session_id, admission_id: now.admission_id })
     void follow(ctx, now)
   } catch (err) {
     host.notify({ kind: 'error', message: `The run could not be stopped: ${err?.message || 'the gateway refused'}` })
