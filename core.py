@@ -501,7 +501,9 @@ class Mirror:
         cap = _int(self.conf.get("max_threads"), 100, PAGE, 1000)
         rows, modified, page = [], "", 1
         while len(rows) < cap:
-            status, rh, data = self._call("GET", f"/notifications?all=true&per_page={PAGE}&page={page}",
+            # ``is_done=false``: with ``all=true`` alone GitHub also returns every notification already marked
+            # Done, so a thread marked Done here (or anywhere) would come back on the next full refresh.
+            status, rh, data = self._call("GET", f"/notifications?all=true&is_done=false&per_page={PAGE}&page={page}",
                                           headers=headers if page == 1 else None)
             if page == 1:
                 if rh.get("x-poll-interval"):

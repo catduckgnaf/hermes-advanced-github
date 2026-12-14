@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Done stays done.** The poll asked GitHub for `all=true`, which also returns every notification already marked Done, so a thread marked Done here (or on github.com) came back in the **All** view and the totals on the next full refresh (every 10 minutes). The poll now sends `is_done=false` as well, so the mirror holds inbox threads only (read and unread). `DELETE /notifications/threads/{id}` itself was correct and is unchanged.
+- A refused or failed Read, Done, Unsubscribe or Mark all read now shows as an error pop-up with GitHub's status and message (it was a low-key info pop-up). The thread stays in the list when GitHub refuses.
+
 ## 0.1.3
 
 - **Configurable reviewer identity.** Review is one button that uses this profile's default reviewer (`review_account`, empty by default), the only available account automatically, or another chosen per pull request under **As…**. New `review_accounts` setting for more logins. Choices come only from settings and the token's own login; the account that opened the pull request is never offered, and review is explained as unavailable when no account is eligible. This replaces the built-in `duckcatgnaf` default: set `review_account: duckcatgnaf` to keep it.
