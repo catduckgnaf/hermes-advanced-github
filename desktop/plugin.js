@@ -286,7 +286,7 @@ function PullRequest({ ctx, pr, review }) {
 
 function Inbox({ ctx, data, category, setCategory, view }) {
   const done = res => {
-    if (res && !res.ok && res.message) host.notify({ kind: 'info', message: res.message })
+    if (res && !res.ok && res.message) host.notify({ kind: 'error', message: res.message })
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   const act = useMutation({ mutationFn: body => ctx.rest('/act', { method: 'POST', body }), onSuccess: done,
