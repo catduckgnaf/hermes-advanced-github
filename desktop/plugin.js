@@ -164,7 +164,9 @@ function ask(route, profile, method, params) {
   return host.requestProfile(route, method, { ...params, profile })
 }
 
-// Feature detection from the gateway's own capability list, never by trying and seeing.
+// Feature detection from the gateway's own capability list, never by trying and seeing. Unlike the session and
+// prompt calls, this one names no profile on purpose: runtime.describe takes no params and the gateway refuses any
+// key, profile included. The route already dials its own profile, and the capability list is the gateway's own.
 async function detach(route) {
   let info
   try {
