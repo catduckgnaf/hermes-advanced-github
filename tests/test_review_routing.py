@@ -496,7 +496,7 @@ def test_nothing_merges_automatically():
     """Merge is reachable only from the confirmed route; review, agent planning and the hook never touch it."""
     src = {n: (ROOT / n).read_text() for n in ("core.py", "service.py", "dashboard/plugin_api.py", "__init__.py", "desktop/plugin.js")}
     callers = [n for n, t in src.items() if "merge_pr(" in t or ".merge(" in t]
-    assert sorted(callers) == ["core.py", "dashboard/plugin_api.py", "service.py"]
+    assert sorted(callers) == ["dashboard/plugin_api.py", "service.py"]  # core.py only defines merge()
     service_src = src["service.py"]
     for name in ("review_plan", "agent_plan", "record_origin"):
         body = service_src.split(f"def {name}(")[1].split("\ndef ")[0]
