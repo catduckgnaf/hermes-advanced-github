@@ -74,6 +74,7 @@ Stored under `plugins.entries.advanced-github.settings`:
 | `poll_seconds` | `60` | how often to ask GitHub; never below 60 or GitHub's `X-Poll-Interval` |
 | `max_threads` | `100` | newest notification threads mirrored (50 to 1000) |
 | `shared_mirror` | `false` | `true` keeps the mirror under the root home, shared with every profile that also sets it |
+| `ignored_repositories` | empty | comma or space separated `owner/repo` names hidden from this profile's inbox, PR views and counts; case insensitive. Empty keeps all repositories visible |
 | `review_account` | empty | this profile's default reviewer: a GitHub login (never a credential). Empty means the profile's own login is the only choice |
 | `review_accounts` | empty | more reviewer logins this profile may review as, comma separated (up to 8); shown under **As…** |
 | `review_profile` | `coding` | the profile a Review request is sent to |
