@@ -189,7 +189,8 @@ class Runs:
         it submits the prompt: from then on a cancel only asks (``cancel_requested``) and the run stays open until
         the gateway's receipt says how it ended; a run already cancelled answers as cancelled and is not claimed.
 
-        Who may end a run: once the gateway has admitted it, only the gateway's own receipt (``receipt``) can, so a
+        Who may end a run: once the gateway has admitted it, only Hermes' own record of the admission can
+        (``receipt``, set by ``service.run_report`` after ``ledger.verified_end`` read it, never taken from a request), so a
         lost connection, an unrecognized answer or a refused cancel can never show a run as over while it may still
         be working; such a report keeps its reason and the run stays open. Before admission the page may end it
         (nothing was sent, or the send went unconfirmed, which ``start`` then retries under the same ids)."""
