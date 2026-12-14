@@ -223,6 +223,17 @@ def test_a_queued_send_for_a_head_that_moved_is_dropped_not_sent(tmp_path, monke
     assert any(r["state"] == "skipped" and r["head"] == OLD[:8] for r in env.rows("own-review"))
 
 
+def test_queued_sends_of_inactive_repositories_never_starve_active_ones(tmp_path):
+    led = auto.Ledger(tmp_path / "s.db")
+    for n in range(1, 21):                                          # older rows for a repository no longer configured
+        assert led.queue("owner/gone", n, f"{n:040x}", "own-review", {}, "queued", 100 + n)
+    assert led.queue(REPO, 7, HEAD, "own-review", {}, "queued", 500)
+    got = led.claim_queued({REPO}, 1000)
+    assert [(p["repo"], p["number"]) for p in got] == [(REPO.lower(), 7)]
+    assert led.claim_queued(set(), 1000) == []                      # nothing active: nothing handed out
+    assert led.claim_queued({REPO}, 1000) == []                     # inactive rows stay queued, untouched
+
+
 def test_every_open_pull_request_is_read_across_pages(tmp_path, monkeypatch):
     env = make(tmp_path, monkeypatch, "own-review", auto_review_released=REPO)
     env.fake.page_size = core.AUTO_PAGE

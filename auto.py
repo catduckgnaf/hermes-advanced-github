@@ -120,8 +120,12 @@ class Ledger:
             db.execute("UPDATE auto SET state='unconfirmed', detail='Interrupted before it was confirmed; not sent "
                        "again automatically. Use the button if it is still needed.' WHERE state='claimed' AND ? - at >= ? "
                        "AND step IN ('own-review','work')", (now, core.AUTO_STALE))
+            # Filter by repository in the query itself: queued rows of paused or removed repositories stay queued,
+            # so a limit applied before the filter would let them fill every selection and starve active ones.
+            names = sorted(repos)
             rows = db.execute("SELECT key, repo, number, head, step, plan FROM auto WHERE state='queued' "
-                              "ORDER BY at LIMIT ?", (limit * 4,)).fetchall()
+                              f"AND repo IN ({','.join('?' * len(names))}) ORDER BY at LIMIT ?",
+                              (*names, limit * 4)).fetchall() if names else []
             out = []
             for key, repo, number, head, step, plan in rows:
                 if repo not in repos or len(out) >= limit:
