@@ -473,6 +473,8 @@ def test_confirmed_merge_goes_through_the_normal_endpoint_pinned_to_the_head(mrg
 def test_merge_is_refused_when_the_head_moved_after_confirmation(mrg):
     fake, m, book = mrg
     fake.live = merge_node(headRefOid="d" * 40,
+                           latestOpinionatedReviews={"nodes": [{"state": "APPROVED", "author": {"login": "duckcatgnaf"},
+                                                                "commit": {"oid": "d" * 40}}]},
                            commits={"nodes": [{"commit": {"oid": "d" * 40, "statusCheckRollup": {"state": "SUCCESS"}}}]})
     out = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
     assert not out["ok"] and "changed after you confirmed" in out["message"] and merged(fake) == []
