@@ -401,7 +401,7 @@ const suppressedByInbox = (pref, state) => pref === 'suppress' || (pref === 'aut
 
 function wantsPopup(t, mode) {
   if (mode === 'everything') return true
-  return mode === 'important' && (IMPORTANT.has(t.reason) || (t.pr && t.pr.ci === 'failure' && t.reason === 'author'))
+  return mode === 'important' && Boolean(IMPORTANT.has(t.reason) || (t.pr && t.pr.ci === 'failure' && t.reason === 'author'))
 }
 const popupFor = (t, mode, pref, state) => !suppressedByInbox(pref, state) && wantsPopup(t, mode)
 
