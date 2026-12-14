@@ -296,7 +296,7 @@ def test_an_automatic_send_shares_the_run_with_the_button(env, tmp_path):
     again = service.auto_run(key, led, runs)
     assert not again["ok"] and again["retry"] is True and not again["started"]
     js = (ROOT / "desktop" / "plugin.js").read_text()
-    assert "opened?.retry" in js and "ok: false, detail: 'The earlier run did not finish" in js
+    assert "opened.retry ? { ok: false" in js and js.count("'/auto-ack'") == 1
 
 
 # --------------------------------------------------------------------------- wiring

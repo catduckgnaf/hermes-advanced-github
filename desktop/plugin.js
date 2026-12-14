@@ -760,13 +760,10 @@ export default {
           if (!live?.ok || !live.current) continue
           // Same background path as the buttons: one run per action, pull request and head.
           const opened = await ctx.rest('/auto-run', { method: 'POST', body: { key: item.key } })
-          if (opened?.retry) {
-            // A failed or cancelled earlier run started nothing: settle the send as failed, never as sent.
-            await ctx.rest('/auto-ack', { method: 'POST', body: { key: item.key, ok: false, detail: 'The earlier run did not finish; nothing was started.' } })
-            continue
-          }
-          if (!opened?.ok) continue
-          const res = opened.started ? await launch(ctx, { run: opened.run, plan: item.plan }) : { ok: true, note: '' }
+          if (!opened?.ok && !opened?.retry) continue
+          // A failed or cancelled earlier run (retry) started nothing: settle the send as failed, never as sent.
+          const res = opened.retry ? { ok: false, why: 'The earlier run did not finish; nothing was started.' }
+            : opened.started ? await launch(ctx, { run: opened.run, plan: item.plan }) : { ok: true, note: '' }
           await ctx.rest('/auto-ack', { method: 'POST', body: { key: item.key, ok: !!res.ok,
             detail: res.ok ? (opened.started ? 'Started in the background.' : 'Already running for this commit.') : (res.why || 'Could not start.') } })
         }
