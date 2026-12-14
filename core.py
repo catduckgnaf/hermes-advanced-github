@@ -37,6 +37,8 @@ THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
 DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ignored_repositories": "",
+            # Automatic local cleanup for already-read inbox threads (0 disables each limit; local mirror only).
+            "read_cleanup_max_age_days": 0, "read_cleanup_max_items": 0,
             # Who the page hands agent work to: a profile for pull requests Hermes did not open, the profile that
             # runs reviews, and the GitHub logins a review can be made as. ``review_account`` is the default and
             # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
@@ -158,6 +160,32 @@ def _int(value: Any, default: int, low: int, high: int) -> int:
         return min(max(int(value), low), high)
     except (TypeError, ValueError):
         return default
+
+
+def _nonneg_int(value: Any, high: int) -> int:
+    if isinstance(value, (bool, float)):
+        return 0
+    try:
+        return min(max(int(value), 0), high)
+    except (TypeError, ValueError):
+        return 0
+
+
+def read_cleanup_config(conf: dict) -> tuple[int, int]:
+    """``(max_age_days, max_items)`` for automatic local cleanup of read threads. ``0`` disables each limit."""
+    return (_nonneg_int(conf.get("read_cleanup_max_age_days"), 3650),
+            _nonneg_int(conf.get("read_cleanup_max_items"), 10000))
+
+
+def _read_timestamp(row: dict) -> Optional[float]:
+    """Effective timestamp of a read thread for retention: newest of ``last_read_at`` and ``updated_at``."""
+    stamps = [float(row[k]) for k in ("last_read_at", "updated_at") if row.get(k) is not None]
+    return max(stamps) if stamps else None
+
+
+def _thread_sort_id(thread_id: Any) -> tuple[int, str]:
+    text = str(thread_id or "")
+    return (int(text) if text.isdigit() else 0, text)
 
 
 def profile_setting(conf: dict, key: str) -> str:
@@ -555,6 +583,7 @@ class Mirror:
         try:
             before = self._signature()
             inbox = self._poll_inbox(now, force)
+            self.cleanup_read_threads(now)
             if inbox == "changed" or force or now - self._f("prs_at") >= PR_EVERY:
                 self._poll_prs(now)
         except GitHubError as exc:
@@ -740,6 +769,7 @@ class Mirror:
             pr = prs.get(d["pr_key"]) or {}
             d["pr"] = {k: pr.get(k) for k in ("state", "ci", "review", "draft", "number", "repo", "author")} if pr else None
             if d["pr"]:
+                d["pr"]["draft"] = bool(pr.get("draft"))
                 d["pr"]["mine"] = bool(pr.get("mine"))
                 d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
             d["categories"] = categories(d, prs)
@@ -777,6 +807,42 @@ class Mirror:
         per["waiting"] = sum(len(v) for v in self.pull_requests().values())
         return {"unread": per["all"], "total": total, "category_unread": per}
 
+    def cleanup_read_threads(self, now: Optional[float] = None) -> int:
+        """Clear already-read threads from the local mirror that exceed ``read_cleanup_max_age_days`` or
+        ``read_cleanup_max_items``. Unread threads are never modified or deleted, and no GitHub API call is made."""
+        max_age_days, max_items = read_cleanup_config(self.conf)
+        if not max_age_days and not max_items:
+            return 0
+        now_ts = self.clock() if now is None else float(now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT id, repo, updated_at, last_read_at FROM thread WHERE unread=0")
+                if not is_ignored_repo(self.conf, r["repo"])]
+            to_remove: set[str] = set()
+            if max_age_days:
+                cutoff = now_ts - max_age_days * 86400
+                for r in rows:
+                    ts = _read_timestamp(r)
+                    if ts is not None and ts < cutoff:
+                        to_remove.add(r["id"])
+            if max_items and len(rows) > max_items:
+                ordered = sorted(rows, key=lambda r: (
+                    1 if _read_timestamp(r) is not None else 0,
+                    _read_timestamp(r) or 0.0,
+                    _thread_sort_id(r["id"]),
+                ), reverse=True)
+                for r in ordered[max_items:]:
+                    to_remove.add(r["id"])
+            removed = 0
+            for tid in sorted(to_remove):
+                removed += self.db.execute("DELETE FROM thread WHERE id=? AND unread=0", (tid,)).rowcount
+            self.db.execute("COMMIT")
+            return removed
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
     # ------------------------------------------------------------------ acting
 
     def act(self, thread: str, action: str) -> dict:
@@ -788,7 +854,9 @@ class Mirror:
             return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
         if action == "read":
             self._call("PATCH", f"/notifications/threads/{thread}")
-            self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (self.clock(), thread))
+            now = self.clock()
+            self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (now, thread))
+            self.cleanup_read_threads(now)
             return {"ok": True, "message": "Marked read on GitHub."}
         if action in ("done", "mute"):
             if action == "mute":
@@ -800,7 +868,8 @@ class Mirror:
 
     def read_all(self, repo: Optional[str] = None) -> dict:
         """Mark every notification read, or one repository's (``owner/name``)."""
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock()))
+        now = self.clock()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
         if repo:
             if not REPO_RE.match(repo):
                 return {"ok": False, "message": "Not a repository name."}
@@ -828,7 +897,9 @@ class Mirror:
                 failed.append(f"{target}: {exc}")
                 continue
             completed += 1
-            n += self.db.execute("UPDATE thread SET unread=0 WHERE repo=? AND unread=1", (target,)).rowcount
+            n += self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE repo=? AND unread=1", (now, target)).rowcount
+        if completed:
+            self.cleanup_read_threads(now)
         if failed:
             return {"ok": False, "message": f"Marked notifications read in {completed} repositories; "
                     f"failed in {len(failed)}: {'; '.join(failed)}"}

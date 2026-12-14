@@ -1,7 +1,7 @@
 name: advanced-github
 label: Advanced GitHub
 kind: standalone
-version: 0.1.3
+version: 0.1.5
 author: catduck
 homepage: https://github.com/catduckgnaf/hermes-advanced-github
 description: >
@@ -46,6 +46,16 @@ config_schema:
     label: Ignored repositories
     description: Comma or space separated owner/repo names to hide from this profile's inbox and pull request views. Empty by default. Hidden repositories are not changed on GitHub.
     default: ""
+  read_cleanup_max_age_days:
+    type: integer
+    label: Auto-clear read items older than (days, 0 = off)
+    description: Automatic local cleanup for already-read inbox items. 0 (default) disables age-based cleanup. Otherwise, read items older than this many days are removed from the local mirror only (never marked done or changed on GitHub, and unread items are never cleared).
+    default: 0
+  read_cleanup_max_items:
+    type: integer
+    label: Auto-clear read items beyond count (0 = off)
+    description: Automatic local cleanup for already-read inbox items. 0 (default) disables count-based cleanup. Otherwise, at most this many of the newest read items are retained in the local mirror (older read items are removed locally only; never changed on GitHub, and unread items are never cleared).
+    default: 0
   review_account:
     type: string
     label: Default reviewer login
@@ -54,7 +64,7 @@ config_schema:
   review_accounts:
     type: string
     label: More reviewer logins
-    description: Other GitHub logins this profile may review as, comma separated. They appear under "As…" on a pull request. This profile's own login is always offered too.
+    description: Other GitHub logins this profile may review as, comma separated. They appear under "Review as…" on a pull request. This profile's own login is always offered too.
     default: ""
   review_profile:
     type: string
