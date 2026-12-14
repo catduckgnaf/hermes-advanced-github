@@ -47,6 +47,7 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
         category = category if category in core.CATEGORIES else "all"
         return {**m.counts(), **m.status(), "view": view, "category": category,
                 "categories": [{"id": k, "label": v} for k, v in core.CATEGORIES.items()],
+                "review": _accounts(m),
                 "threads": m.threads("all" if view == "all" else "unread", category),
                 "pull_requests": m.pull_requests()}
     finally:
@@ -87,7 +88,253 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
 
 
 LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
-          "shared_mirror": "Share one mirror across profiles"}
+          "shared_mirror": "Share one mirror across profiles", "review_account": "Default reviewer login", "review_accounts": "More reviewer logins",
+          "review_profile": "Profile that runs reviews", "fallback_profile": "Profile for pull requests Hermes did not open",
+          "merge_method": "Merge method"}
+
+
+# --------------------------------------------------------------------------- review and agent work
+#
+# The page asks here what to do, and does it itself: it opens a chat and sends the returned prompt. The plugin
+# never holds a review account's credential and never posts to GitHub for these two actions; the agent that
+# receives the prompt uses the credential it already has. Planning is separate from sending so the rules (which
+# account, which session, which fallback) can be tested without a window.
+
+REVIEW_PROMPT = (
+    "Review pull request {repo}#{number} ({url}) as the GitHub account {account}. {how} Review the current head "
+    "once and post one COMMENT review through that procedure; report the review URL or the reason it was refused. "
+    "Do not approve, request changes, merge, push, edit the branch or resolve threads. Never print, copy or write "
+    "a token.")
+REVIEW_HOW = {
+    "review": ("Use this profile's existing review procedure for {account} and its stored credential. If there is none "
+               "for that account, post nothing and say so."),
+    "current": ("Use the GitHub login the gh CLI already has in this profile. First check that it is {account}; if it "
+                "is not, post nothing and say so."),
+}
+AGENT_PROMPT = (
+    "Work on the comments and review findings on pull request {repo}#{number} ({url}). Read the latest review on the "
+    "current head and every unresolved thread, check each finding against the code, fix the valid ones with a test "
+    "and push to this pull request's own branch (merge the base in; never rebase or force push), and reply on a "
+    "thread with evidence when a finding is not valid. Do not merge, approve, mark ready or resolve a thread "
+    "you did not fix.")
+
+
+def _accounts(m: core.Mirror) -> dict:
+    """The identities a review can be made as, from this profile's settings only: the configured reviewer logins
+    (``review_account`` first, then ``review_accounts``) and the login of the profile's own token once the mirror
+    has seen it. ``default`` is the configured default, or ``""`` when none is set. No credential is read."""
+    login = (m.meta("login") or "").strip()
+    configured = core.review_logins(m.conf)
+    accounts = [{"id": a, "kind": "review", "label": f"{a} (review account)"} for a in configured]
+    if login and core.LOGIN_RE.match(login) and login.lower() not in {a.lower() for a in configured}:
+        accounts.append({"id": login, "kind": "current", "label": f"{login} (this profile's login)"})
+    return {"default": core.review_account(m.conf), "accounts": accounts}
+
+
+def choose_reviewer(info: dict, author: Any, requested: Any = None) -> tuple[Optional[dict], str]:
+    """Pick the identity for one pull request, or say why there is none. An account that opened the pull request is
+    never eligible. A requested account (the per-pull-request override) must be offered and eligible. Otherwise the
+    configured default is used when eligible; a single eligible account is used automatically; when the default
+    authored the pull request the first eligible alternate is used; with several eligible and no default the
+    caller must choose."""
+    accounts = info.get("accounts") or []
+    who = str(author or "").lower()
+    eligible = [a for a in accounts if a["id"].lower() != who]
+    if requested:
+        asked = next((a for a in accounts if a["id"].lower() == str(requested).lower()), None)
+        if not asked:
+            return None, "Choose " + (" or ".join(a["id"] for a in eligible) or "an account that did not open it") + "."
+        if asked["id"].lower() == who:
+            return None, f"{asked['id']} opened this pull request, so it cannot review it."
+        return asked, ""
+    if not eligible:
+        names = " and ".join(a["id"] for a in accounts) or "no account"
+        return None, (f"No account can review this pull request: {names} opened it or is not available. Add another "
+                      "reviewer login to review_accounts.")
+    default = next((a for a in eligible if a["id"].lower() == str(info.get("default") or "").lower()), None)
+    if default:
+        return default, ""
+    # The configured default (if any) is not eligible, so it opened the pull request: say who stands in.
+    note = f"{info['default']} opened it, so {eligible[0]['id']} is used." if info.get("default") else ""
+    if len(eligible) == 1 or info.get("default"):
+        return eligible[0], note
+    return None, "Choose " + " or ".join(a["id"] for a in eligible) + "."
+
+
+def _open_pr(m: core.Mirror, repo: Any, number: Any) -> tuple[Optional[dict], str]:
+    """The mirrored open pull request that GitHub also reports open right now, or why there is none. Only pull
+    requests the mirror already lists can be acted on, so a crafted request cannot point an agent at an arbitrary
+    repository, and a pull request closed since the last poll is refused (fail closed when GitHub cannot say)."""
+    try:
+        n = int(number)
+    except (TypeError, ValueError):
+        return None, "Not a pull request number."
+    if not isinstance(repo, str) or not core.REPO_RE.match(repo) or n < 1:
+        return None, "Not a pull request."
+    pr = m.pr_row(repo, n)
+    if not pr:
+        return None, "This page does not list that pull request yet. Refresh and try again."
+    if pr.get("state") != "open":
+        return None, "That pull request is not open."
+    # The mirror can be minutes old: ask GitHub now, and refuse when it is closed or the answer is unavailable.
+    try:
+        live = m.live_pr_state(repo, n)
+    except core.GitHubError as exc:
+        return None, f"Could not confirm on GitHub that it is still open ({exc})."
+    if live != "open":
+        return None, ("That pull request is no longer open on GitHub." if live == "closed"
+                      else "Could not confirm on GitHub that it is still open.")
+    return pr, ""
+
+
+def review_plan(repo: Any, number: Any, account: Optional[str] = None, mirror: Optional[core.Mirror] = None,
+                origins: Optional[core.Origins] = None) -> dict:
+    """Plan a review: which account, which profile, what to send. Nothing is sent or posted here. The account
+    defaults to the dedicated review account; the only other choice is this profile's own login."""
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        pr, why = _open_pr(m, repo, number)
+        if not pr:
+            return {"ok": False, "message": why}
+        chosen, note = choose_reviewer(_accounts(m), pr.get("author"), account)
+        if not chosen:
+            return {"ok": False, "message": note}
+        if not (origins or core.Origins()).claim(f"review:{repo}#{pr['number']}:{chosen['id'].lower()}"):
+            return {"ok": False, "message": "That review was requested a moment ago."}
+        profile = core.profile_setting(m.conf, "review_profile")
+        prompt = REVIEW_PROMPT.format(repo=repo, number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}",
+                                      account=chosen["id"], how=REVIEW_HOW[chosen["kind"]].format(account=chosen["id"]))
+        return {"ok": True, "kind": "review", "account": chosen["id"], "prompt": prompt,
+                "target": {"type": "profile", "profile": profile},
+                "message": f"Review as {chosen['id']} sent to {profile}." + (f" {note}" if note else "")}
+    finally:
+        if own:
+            m.close()
+
+
+def agent_plan(repo: Any, number: Any, mirror: Optional[core.Mirror] = None,
+               origins: Optional[core.Origins] = None) -> dict:
+    """Plan agent work on a pull request's comments and review findings. Goes to the Hermes session that opened
+    the pull request when one was recorded; otherwise (a pull request opened by hand, before this was recorded,
+    or with a damaged record) to the fallback profile. ``fallback`` is always returned so the page can use it
+    when the recorded session can no longer be opened. Only pull requests you opened are worked on."""
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        pr, why = _open_pr(m, repo, number)
+        if not pr:
+            return {"ok": False, "message": why}
+        book = origins or core.Origins()
+        origin = book.lookup(repo, pr["number"])
+        if not pr.get("mine") and not origin:
+            return {"ok": False, "message": "You did not open this pull request, so no agent is sent to it."}
+        if not book.claim(f"agent:{repo}#{pr['number']}"):
+            return {"ok": False, "message": "An agent was sent to that pull request a moment ago."}
+        fallback = {"type": "profile", "profile": core.profile_setting(m.conf, "fallback_profile")}
+        prompt = AGENT_PROMPT.format(repo=repo, number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}")
+        if origin:
+            target = {"type": "session", "session_id": origin["session_id"], "profile": origin["profile"]}
+            message = "Sent to the session that opened this pull request."
+        else:
+            target, message = fallback, f"No Hermes session is recorded for this pull request; sent to {fallback['profile']}."
+        return {"ok": True, "kind": "agent", "route": "origin" if origin else "fallback", "prompt": prompt,
+                "target": target, "fallback": fallback, "message": message}
+    finally:
+        if own:
+            m.close()
+
+
+def _merge_target(m: core.Mirror, repo: Any, number: Any) -> tuple[Optional[dict], str]:
+    """A pull request the user may be asked to merge: listed by this page, open, and either theirs or in their own
+    repositories. GitHub still decides who may merge; this only keeps the control off pull requests that are neither."""
+    pr, why = _open_pr(m, repo, number)
+    if not pr:
+        return None, why
+    if not (pr.get("mine") or pr.get("in_my_repos")):
+        return None, "Merge is offered only for your pull requests and ones in your repositories."
+    return pr, ""
+
+
+def merge_method(conf: dict) -> str:
+    value = str(conf.get("merge_method") or "").strip().lower()
+    return value if value in core.MERGE_METHODS else "squash"
+
+
+def _unmet(gates: list) -> str:
+    return "; ".join(f"{g['label']} ({g['detail']})" for g in gates if not g["ok"])
+
+
+def merge_check(repo: Any, number: Any, mirror: Optional[core.Mirror] = None) -> dict:
+    """What the confirmation dialog shows: the live gates for this pull request and its exact head. Read only;
+    merging is a separate call the user confirms."""
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        pr, why = _merge_target(m, repo, number)
+        if not pr:
+            return {"ok": False, "message": why}
+        try:
+            gate = m.merge_gate(repo, pr["number"])
+        except core.GitHubError as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "can_merge": gate["ok"], "head": gate["head"], "title": gate["title"],
+                "base": gate.get("base", ""), "gates": gate["gates"], "method": merge_method(m.conf),
+                "message": "" if gate["ok"] else "Not ready: " + _unmet(gate["gates"])}
+    finally:
+        if own:
+            m.close()
+
+
+def merge_pr(repo: Any, number: Any, head: Any, confirmed: Any = False, mirror: Optional[core.Mirror] = None,
+             origins: Optional[core.Origins] = None) -> dict:
+    """Merge one pull request, only when the user confirmed it for this exact head and every gate still holds on
+    GitHub right now. Uses GitHub's normal merge endpoint pinned to ``head``, so branch protection applies and a
+    push after the confirmation makes GitHub refuse. There is no admin or bypass path, and nothing but the page's
+    confirmed button calls this."""
+    if confirmed is not True:
+        return {"ok": False, "message": "Merging needs your confirmation."}
+    if not isinstance(head, str) or not core.HEAD_RE.match(head):
+        return {"ok": False, "message": "Not a commit id."}
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        pr, why = _merge_target(m, repo, number)
+        if not pr:
+            return {"ok": False, "message": why}
+        try:
+            gate = m.merge_gate(repo, pr["number"])
+            if not gate["ok"]:
+                return {"ok": False, "gates": gate["gates"], "message": "Not merged: " + _unmet(gate["gates"])}
+            if gate["head"] != head:
+                return {"ok": False, "message": "The pull request changed after you confirmed. Check it again."}
+            if not (origins or core.Origins()).claim(f"merge:{repo}#{pr['number']}"):
+                return {"ok": False, "message": "A merge was requested a moment ago."}
+            out = m.merge(repo, pr["number"], head, merge_method(m.conf))
+        except core.GitHubError as exc:
+            return {"ok": False, "message": str(exc)}
+        if out.get("ok"):
+            broadcast()
+        return out
+    finally:
+        if own:
+            m.close()
+
+
+def record_origin(tool_name: Any = None, args: Any = None, result: Any = None, session_id: Any = None,
+                  conversation_id: Any = None, status: Any = None, error_type: Any = None,
+                  profile: Optional[str] = None, origins: Optional[core.Origins] = None, **_: Any) -> bool:
+    """Gateway hook ``post_tool_call``: when the call opened a pull request, remember which session did. Never
+    raises, never stores the command or its output. ``True`` when a new origin was written."""
+    try:
+        made = core.pr_created_by(tool_name, args, result, status, error_type)
+        if not made:
+            return False
+        return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id,
+                                                  profile or core.profile_name())
+    except Exception as exc:
+        log.debug("advanced-github origin not recorded: %s", exc)
+        return False
 
 
 def settings_view() -> dict:

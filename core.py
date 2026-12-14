@@ -20,6 +20,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from email.utils import formatdate
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -35,7 +36,20 @@ SCHEMA_VERSION = "3"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
-DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False}
+DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False,
+            # Who the page hands agent work to: a profile for pull requests Hermes did not open, the profile that
+            # runs reviews, and the GitHub logins a review can be made as. ``review_account`` is the default and
+            # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
+            # offered too. Empty means "none configured": the token's own login is then the only choice.
+            "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
+            "merge_method": "squash"}
+PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
+PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+GH_PR_CREATE_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+(?:[^-\s]\S*\s+)?)*pr\s+create\b")
+ORIGIN_KEEP = 2000     # pull request origins kept; the oldest go first
+DISPATCH_WINDOW = 30   # seconds during which the same review or agent request is refused as a double click
 # The page's categories, in order. A thread can be in several; "all" is everything. "waiting" lists open
 # pull requests rather than notifications: yours waiting on a maintainer's review, and others' in your repos.
 CATEGORIES = {"all": "All", "comments": "Comments", "issues": "Issues", "red": "PRs CI failing",
@@ -59,6 +73,17 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 PR_FIELDS = """fragment P on PullRequest { number title url state isDraft reviewDecision updatedAt
   author { login } repository { nameWithOwner }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
+
+MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
+  state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision
+  reviewThreads(first: 100) { totalCount nodes { isResolved } }
+  commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }"""
+HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
+MERGE_METHODS = ("squash", "merge", "rebase")
+
+
+def _gate(id_: str, label: str, ok: bool, detail: str) -> dict:
+    return {"id": id_, "label": label, "ok": bool(ok), "detail": "" if ok else detail}
 
 Fetch = Callable[[str, str, dict, Optional[bytes]], tuple[int, dict, bytes]]
 
@@ -110,6 +135,139 @@ def _int(value: Any, default: int, low: int, high: int) -> int:
         return min(max(int(value), low), high)
     except (TypeError, ValueError):
         return default
+
+
+def profile_setting(conf: dict, key: str) -> str:
+    """A profile name from the settings, or the default when it is not a valid profile id."""
+    value = str(conf.get(key) or "").strip()
+    return value if PROFILE_RE.match(value) else str(DEFAULTS[key])
+
+
+def review_account(conf: dict) -> str:
+    """This profile's default reviewer login from the settings, or ``""`` when unset or not a valid login."""
+    value = str(conf.get("review_account") or "").strip()
+    return value if LOGIN_RE.match(value) else ""
+
+
+def review_logins(conf: dict) -> list:
+    """The reviewer logins configured for this profile, default first, valid and unique (case-insensitive).
+    ``review_accounts`` may be a list or a comma or space separated string. At most 8."""
+    raw = conf.get("review_accounts")
+    extra = raw if isinstance(raw, (list, tuple)) else re.split(r"[,\s]+", str(raw or ""))
+    out, seen = [], set()
+    for value in [review_account(conf)] + [str(v).strip() for v in extra]:
+        if value and LOGIN_RE.match(value) and value.lower() not in seen:
+            seen.add(value.lower())
+            out.append(value)
+    return out[:8]
+
+
+def profile_name() -> str:
+    """The active profile's name (``default`` for the root home), resolved on every call."""
+    home = profile_home()
+    return home.name if home.parent.name == "profiles" else "default"
+
+
+# --------------------------------------------------------------------------- where a pull request came from
+
+def origins_path() -> Path:
+    """``origins.db`` under the root home, so every profile sees which session opened a pull request;
+    ``ADVANCED_GITHUB_DIR`` (tests) overrides the folder."""
+    if os.environ.get("ADVANCED_GITHUB_DIR"):
+        return Path(os.environ["ADVANCED_GITHUB_DIR"]) / "origins.db"
+    return root_home() / "plugin-data" / PLUGIN / "origins.db"
+
+
+def pr_created_by(tool_name: Any, args: Any, result: Any, status: Any = None, error_type: Any = None) -> Optional[tuple]:
+    """``(repo, number)`` when a finished tool call opened a pull request, else ``None``. Only a terminal command
+    running ``gh pr create``, or a pull-request-create tool, counts, and only when it succeeded and printed the
+    new pull request's URL (a refusal that names an existing one is not a creation)."""
+    if error_type or str(status or "").lower() in ("error", "blocked", "failed"):
+        return None
+    name = str(tool_name or "").lower()
+    if name == "terminal":
+        command = args.get("command") if isinstance(args, dict) else None
+        if not isinstance(command, str) or not GH_PR_CREATE_RE.search(command):
+            return None
+    elif not ("create_pull_request" in name or "pull_request_create" in name):
+        return None
+    text = result if isinstance(result, str) else json.dumps(result, default=str) if result is not None else ""
+    if "already exists" in text.lower():
+        return None
+    found = sorted(set(PR_URL_RE.findall(text)))
+    # One distinct pull request URL or nothing: a chained command that also prints other URLs is not trusted.
+    return (found[0][0], int(found[0][1])) if len(found) == 1 else None
+
+
+class Origins:
+    """Which Hermes session opened which pull request, and a short memory of requests just made. A separate file
+    from the mirror (which is a cache that can be rebuilt): this is kept. Holds only the repository, number,
+    session ids and profile name, never a command, a result or a token. The first session to record a pull request
+    keeps it; a later mention never takes it over. Every method answers ``None``/``False`` rather than raising,
+    so a damaged or missing file means "no origin known" (the legacy case), not an error."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path else origins_path()
+
+    def _open(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(self.path), timeout=5, isolation_level=None)
+        db.execute("CREATE TABLE IF NOT EXISTS origin(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+                   "conversation_id TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL, created_at REAL NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY, at REAL NOT NULL)")
+        return db
+
+    def record(self, repo: Any, number: Any, session_id: Any, conversation_id: Any, profile: Any,
+               now: Optional[float] = None) -> bool:
+        """Remember the session that opened ``repo#number``. ``False`` when anything is invalid or already known."""
+        try:
+            repo, number, profile = str(repo or ""), int(number), str(profile or "")
+        except (TypeError, ValueError):
+            return False
+        session_id, conversation_id = str(session_id or ""), str(conversation_id or "")
+        if (not REPO_RE.match(repo) or number < 1 or not SESSION_RE.match(session_id) or not PROFILE_RE.match(profile)
+                or (conversation_id and not SESSION_RE.match(conversation_id))):
+            return False
+        try:
+            with closing(self._open()) as db:
+                done = db.execute("INSERT OR IGNORE INTO origin VALUES(?, ?, ?, ?, ?)",
+                                  (f"{repo}#{number}", session_id, conversation_id, profile,
+                                   time.time() if now is None else now)).rowcount == 1
+                db.execute("DELETE FROM origin WHERE key NOT IN (SELECT key FROM origin ORDER BY created_at DESC LIMIT ?)",
+                           (ORIGIN_KEEP,))
+                return done
+        except (sqlite3.Error, OSError):
+            return False
+
+    def lookup(self, repo: str, number: int) -> Optional[dict]:
+        """The recorded origin of ``repo#number`` (``session_id``, ``conversation_id``, ``profile``) or ``None``."""
+        try:
+            with closing(self._open()) as db:
+                row = db.execute("SELECT session_id, conversation_id, profile FROM origin WHERE key=?",
+                                 (f"{repo}#{int(number)}",)).fetchone()
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            return None
+        if not row or not SESSION_RE.match(row[0] or "") or not PROFILE_RE.match(row[2] or ""):
+            return None
+        return {"session_id": row[0], "conversation_id": row[1] or "", "profile": row[2]}
+
+    def claim(self, key: str, now: Optional[float] = None, window: int = DISPATCH_WINDOW) -> bool:
+        """``False`` when the same request was made less than ``window`` seconds ago (a double click). A damaged
+        file never blocks a request: it only stops the double-click guard."""
+        now = time.time() if now is None else now
+        try:
+            with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT at FROM dispatch WHERE key=?", (key,)).fetchone()
+                if row and 0 <= now - row[0] < window:
+                    db.execute("ROLLBACK")
+                    return False
+                db.execute("DELETE FROM dispatch WHERE at < ?", (now - 86400,))
+                db.execute("INSERT OR REPLACE INTO dispatch VALUES(?, ?)", (key, now))
+                db.execute("COMMIT")
+                return True
+        except (sqlite3.Error, OSError):
+            return True
 
 
 # --------------------------------------------------------------------------- GitHub
@@ -422,6 +580,65 @@ class Mirror:
     def prs(self) -> dict[str, dict]:
         return {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr")}
 
+    def pr_row(self, repo: str, number: int) -> Optional[dict]:
+        """One mirrored pull request by repository and number, or ``None`` when the mirror does not know it."""
+        r = self.db.execute("SELECT * FROM pr WHERE key=?", (f"{repo}#{number}",)).fetchone()
+        return dict(r) if r else None
+
+    def live_pr_state(self, repo: str, number: int) -> str:
+        """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``),
+        or ``""`` when GitHub did not say. Callers treat anything but ``open`` as not open."""
+        _, _, out = self._call("GET", f"/repos/{repo}/pulls/{int(number)}")
+        state = str((out or {}).get("state") or "").lower() if isinstance(out, dict) else ""
+        return state if state in ("open", "closed") else ""
+
+    # ------------------------------------------------------------------ merging
+
+    def merge_gate(self, repo: str, number: int) -> dict:
+        """Read the pull request live (never the mirror) and say whether it may be merged: not a draft, exact head
+        green (the rollup belongs to that head), GitHub's own merge state CLEAN (required checks and branch
+        protection satisfied, up to date), approved, and no unresolved review thread. Strict on purpose: anything
+        it cannot verify is a failed gate. Read only."""
+        owner, name = repo.split("/", 1)
+        data = self._graphql(MERGE_QUERY, {"o": owner, "n": name, "p": int(number)})
+        pr = ((data.get("repository") or {}).get("pullRequest")) or None
+        if not pr:
+            return {"ok": False, "head": "", "title": "", "gates": [_gate("found", "Pull request found", False,
+                                                                           "GitHub does not return it.")]}
+        head = str(pr.get("headRefOid") or "")
+        commit = ((((pr.get("commits") or {}).get("nodes")) or [{}])[-1] or {}).get("commit") or {}
+        rollup = (commit.get("statusCheckRollup") or {}).get("state") or ""
+        threads = pr.get("reviewThreads") or {}
+        total = int(threads.get("totalCount") or 0)
+        unresolved = sum(1 for t in (threads.get("nodes") or []) if not (t or {}).get("isResolved"))
+        decision, state = str(pr.get("reviewDecision") or ""), str(pr.get("mergeStateStatus") or "")
+        gates = [
+            _gate("open", "Open and ready", pr.get("state") == "OPEN" and not pr.get("isDraft"),
+                  "Draft pull requests are not merged." if pr.get("isDraft") else f"State {pr.get('state')}."),
+            _gate("ci", "CI green on this exact head", rollup == "SUCCESS" and commit.get("oid") == head,
+                  f"CI on {head[:8]} is {rollup.lower() or 'not reported'}."),
+            _gate("approval", "Approved", decision == "APPROVED",
+                  {"CHANGES_REQUESTED": "Changes are requested.", "REVIEW_REQUIRED": "A required review is missing.",
+                   "": "No approving review is recorded."}.get(decision, f"Review decision {decision}.")),
+            _gate("threads", "No unresolved review findings", total <= 100 and unresolved == 0,
+                  f"{unresolved} unresolved thread(s)." if total <= 100 else "More than 100 threads; not verified."),
+            _gate("protection", "Branch protection satisfied", state == "CLEAN" and pr.get("mergeable") == "MERGEABLE",
+                  f"GitHub reports {state.lower() or 'unknown'} / {str(pr.get('mergeable') or 'unknown').lower()}."),
+        ]
+        return {"ok": all(g["ok"] for g in gates) and bool(HEAD_RE.match(head)), "head": head,
+                "title": str(pr.get("title") or "")[:300], "base": str(pr.get("baseRefName") or ""), "gates": gates}
+
+    def merge(self, repo: str, number: int, head: str, method: str) -> dict:
+        """Merge through GitHub's normal merge endpoint, pinned to ``head`` so a push after the check makes GitHub
+        refuse it. Branch protection applies as it does for anyone; nothing here bypasses it. The caller has
+        already confirmed and re-run ``merge_gate``."""
+        _, _, out = self._call("PUT", f"/repos/{repo}/pulls/{int(number)}/merge",
+                               body={"sha": head, "merge_method": method})
+        if not (isinstance(out, dict) and out.get("merged")):
+            return {"ok": False, "message": str((out or {}).get("message") or "GitHub did not merge it.")[:300]}
+        self.db.execute("UPDATE pr SET state='merged' WHERE key=?", (f"{repo}#{int(number)}",))
+        return {"ok": True, "message": "Merged."}
+
     def threads(self, view: str = "unread", category: str = "all") -> list[dict]:
         """Inbox threads, newest first, each with its categories and (for a pull request) its state and CI."""
         prs = self.prs()
@@ -432,7 +649,10 @@ class Mirror:
             d["unread"], d["private"] = bool(d["unread"]), bool(d["private"])
             d["pr_key"] = pr_key_of(d["api_url"])
             pr = prs.get(d["pr_key"]) or {}
-            d["pr"] = {k: pr.get(k) for k in ("state", "ci", "review", "draft", "number")} if pr else None
+            d["pr"] = {k: pr.get(k) for k in ("state", "ci", "review", "draft", "number", "repo", "author")} if pr else None
+            if d["pr"]:
+                d["pr"]["mine"] = bool(pr.get("mine"))
+                d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
             d["categories"] = categories(d, prs)
             if category == "all" or category in d["categories"]:
                 out.append(d)

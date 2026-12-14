@@ -18,6 +18,15 @@ The GitHub bell turned out to be a second inbox nobody checks. This puts it on t
 - **PRs waiting** lists open pull requests rather than notifications: *Waiting on maintainer review* (yours in other people's repositories, not a draft, no approval or changes requested yet), *Your repos* (opened by others in your repositories) and *Your review requested* (elsewhere), each with CI, review and draft badges.
 - **Act on a thread:** Open (in your default browser; marks it read), Mark read, Done (out of your GitHub inbox), Unsubscribe (stop notifications for that thread, then Done), and Mark all read. These change your inbox on github.com, not just this page.
 - **Pop-ups** (Settings ▸ Plugins ▸ Advanced GitHub): off, *Important* (the default: review requests, mentions, assignments, security alerts, your own pull requests turning red) or everything, as native notifications while you are away from Hermes. The app's own *Plugin notifications* switch must be on too.
+- **No duplicate pop-ups with Advanced Inbox.** *When Advanced Inbox is on* has three choices: **Auto** (the default) hides GitHub pop-ups while Advanced Inbox is on in the app and shows them otherwise; **Always hide**; **Always show**. Auto reads the app's read-only plugin on/off map (`host.pluginDecisions`), re-read at every check. If the app does not offer that map, Auto cannot tell and keeps showing pop-ups; the settings screen says so, and Always hide is the override. The unread count in the sidebar is never affected.
+
+## Review, work on comments, merge
+
+Open pull requests (in the inbox and under PRs waiting) carry three buttons. All three are user invoked; nothing runs on its own.
+
+- **Review** is one button, **Review as `<login>`**. It asks the profile in `review_profile` (default `coding`) to run one review of the current head as that GitHub login, through the review procedure that profile already has. Which login: the profile's default reviewer (`review_account`) when set; the only available account when there is just one; and, when the default opened the pull request, the first eligible alternate. **As…** appears when more than one account is eligible and overrides the choice for that pull request only. An account that opened the pull request is never offered or used, since GitHub does not let an author review their own; when no configured account can review it, the button is off and says why. The accounts offered come only from this profile's settings (`review_account`, `review_accounts`) plus the login of the profile's own `GITHUB_TOKEN`. This plugin never stores or sends a credential, in the page or the backend, and never posts to GitHub itself; the prompt tells the agent not to approve, request changes, merge, push or print a token. A repeat within 30 seconds is ignored, and Review and Work on comments first ask GitHub whether the pull request is still open (one read), refusing when it is closed, merged or the answer is unavailable.
+- **Work on comments** (your own pull requests). Sends the agent a prompt to read the latest review and open threads, fix valid findings with a test, push to the pull request's own branch (merging the base in, never rebasing or force pushing) and reply with evidence otherwise. It goes to **the Hermes session that opened the pull request**: a `post_tool_call` hook notes the session when a successful `gh pr create` prints the new pull request's URL. When no session is recorded (a pull request opened by hand or before this version, a missing or damaged record) or the session can no longer be opened, it goes to a new chat in `fallback_profile` (default `coding`).
+- **Merge** (your pull requests and ones in your repositories). It reads the pull request live from GitHub and opens a confirmation only when all of these hold on the exact current head: open and not a draft, CI green on that head, approved, no unresolved review thread, and GitHub reports the branch protection satisfied (merge state clean). Confirming calls GitHub's normal merge endpoint pinned to that head with `merge_method` (default `squash`), so branch protection applies as for anyone, a push after you confirmed makes GitHub refuse, and there is no admin or auto-merge path. Anything the page cannot verify counts as not ready.
 
 ## Install
 
@@ -44,9 +53,18 @@ Needs Hermes Agent and Hermes Desktop 1.0 or newer.
 - **Agent half:** `hermes plugins update advanced-github`, then restart the gateway.
 - **Desktop half:** Desktop has no Update button for pages installed from Git. Run **Install from Git** again with the same repository and check **force reinstall**. The page reloads by itself.
 
+### Choosing who reviews
+
+Set this per profile; nothing is built in.
+
+- **One account** (the default): leave both settings empty. Review uses the login of the profile's `GITHUB_TOKEN`.
+- **A dedicated review account**: set `review_account` to its login, for example `hermes config set plugins.entries.advanced-github.settings.review_account <login>` or under Settings ▸ Plugins ▸ Advanced GitHub. The agent in `review_profile` must already be able to review as that login (its credential lives in that profile's own secret store, not here).
+- **Several**: also set `review_accounts` to the other logins, comma separated. The default is used unless it opened the pull request; **As…** picks another for one pull request.
+- Two people can set up the same plugin differently: each profile's settings decide, so one profile can default to a dedicated reviewer and another to a different one, with no change to the plugin.
+
 ## Configure
 
-The **Settings** button in the page header shows these for the active profile, and **Edit in Settings** opens Hermes' own form for them (Settings ▸ Plugins ▸ Advanced GitHub). `hermes plugins config advanced-github` does the same from a terminal.
+The **Settings** button in the page header opens a settings screen with **Back**, **Save** and **Cancel**: the pop-up choices are staged and written only by Save, Cancel discards them, and Back asks before dropping unsaved edits. The main page keeps its view and category while it is open. The token and the profile's settings below are shown there read only; **Edit in Settings** opens Hermes' own form for them (Settings ▸ Plugins ▸ Advanced GitHub), where the token is set as a secret. `hermes plugins config advanced-github` does the same from a terminal.
 
 Stored under `plugins.entries.advanced-github.settings`:
 
@@ -56,6 +74,11 @@ Stored under `plugins.entries.advanced-github.settings`:
 | `poll_seconds` | `60` | how often to ask GitHub; never below 60 or GitHub's `X-Poll-Interval` |
 | `max_threads` | `100` | newest notification threads mirrored (50 to 1000) |
 | `shared_mirror` | `false` | `true` keeps the mirror under the root home, shared with every profile that also sets it |
+| `review_account` | empty | this profile's default reviewer: a GitHub login (never a credential). Empty means the profile's own login is the only choice |
+| `review_accounts` | empty | more reviewer logins this profile may review as, comma separated (up to 8); shown under **As…** |
+| `review_profile` | `coding` | the profile a Review request is sent to |
+| `fallback_profile` | `coding` | where Work on comments goes when no session is recorded for the pull request |
+| `merge_method` | `squash` | `squash`, `merge` or `rebase`, used by Merge |
 
 ## Commands
 
@@ -67,12 +90,12 @@ Stored under `plugins.entries.advanced-github.settings`:
 
 ## Disclosure
 
-- **Network:** `api.github.com` only: `GET /notifications`, `GET /user`, `POST /graphql` (read-only queries), and, only when you press a button, `PATCH`/`DELETE /notifications/threads/<id>`, `PUT /notifications/threads/<id>/subscription` and `PUT /notifications` (or `/repos/<repo>/notifications`) for Mark all read. Nothing else, no telemetry, no model calls.
+- **Network:** `api.github.com` only: `GET /notifications`, `GET /user`, `POST /graphql` (read-only queries), and, only when you press a button, `PATCH`/`DELETE /notifications/threads/<id>`, `PUT /notifications/threads/<id>/subscription` and `PUT /notifications` (or `/repos/<repo>/notifications`) for Mark all read, and `PUT /repos/<repo>/pulls/<n>/merge` for a confirmed Merge. The Merge gate also reads the pull request's head, CI, review decision, threads and merge state with one more read-only GraphQL query. Nothing else, no telemetry, no model calls.
 - **Credentials:** the active profile's `GITHUB_TOKEN` (declared in `requires_env`), read with `agent.secret_scope.get_secret`. Never read from a file or another tool's login, never written anywhere.
-- **Files written:** `<profile home>/plugin-data/advanced-github/github.db` (+ `-wal`/`-shm`), resolved through `get_hermes_home()` on every call; under the root home instead only for a profile that sets `shared_mirror: true`. It holds the mirrored threads, pull request state and poll bookkeeping. It is a cache; deleting it is safe.
-- **Backend:** `GET /api/plugins/advanced-github/items`, `POST /act`, `POST /read-all`, `POST /refresh`, `GET /settings` (read only: the profile's settings and whether its token is set), inside Hermes' authenticated dashboard mount. After a change it broadcasts `plugin.advanced-github.changed` to connected Desktop windows (no payload).
-- **Hooks:** one, `on_kanban_dispatch_tick` (at most every 30 s per mirror): settings, mirror path and token are resolved in the hook's profile scope, then the poll runs in a background thread with only those values.
-- **Desktop page (`desktop/plugin.js`):** imports only `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`; talks only to its own backend through `ctx.rest`; opens links with `ctx.os.openExternal`; registers one page, one sidebar row, one palette command and one settings page; polls its backend once a minute for the unread count and pop-ups; keeps its view choices and the pop-up setting in `ctx.storage`.
+- **Files written:** `<profile home>/plugin-data/advanced-github/github.db` (+ `-wal`/`-shm`), resolved through `get_hermes_home()` on every call; under the root home instead only for a profile that sets `shared_mirror: true`. It holds the mirrored threads, pull request state and poll bookkeeping. It is a cache; deleting it is safe. Also `<root home>/plugin-data/advanced-github/origins.db`: for each pull request a session opened, the repository, number, session id, conversation id and profile name, plus the last few requests (to ignore double clicks). No command, output, token or text. Deleting it only means Work on comments uses the fallback profile.
+- **Backend:** `GET /api/plugins/advanced-github/items`, `POST /act`, `POST /read-all`, `POST /refresh`, `GET /settings` (read only: the profile's settings and whether its token is set), `POST /review-plan` and `POST /agent-plan` (plan only: they return a prompt and a target, and post nothing), `POST /merge-check` (read only) and `POST /merge` (needs `confirmed: true` and the exact head), inside Hermes' authenticated dashboard mount. After a change it broadcasts `plugin.advanced-github.changed` to connected Desktop windows (no payload).
+- **Hooks:** two. `on_kanban_dispatch_tick` (at most every 30 s per mirror): settings, mirror path and token are resolved in the hook's profile scope, then the poll runs in a background thread with only those values. `post_tool_call`: reads a finished tool call's name, command and result in memory to spot a successful `gh pr create`, and stores only the ids described above.
+- **Desktop page (`desktop/plugin.js`):** imports only `@hermes/plugin-sdk`, `react` and `react/jsx-runtime`; talks only to its own backend through `ctx.rest`; opens links with `ctx.os.openExternal`; sends Review and Work on comments prompts with `host.openSession`, `host.newChat` and `host.composer` (the supported composer door, as if typed); asks for confirmation with the SDK's `ConfirmDialog` before Merge; registers one page, one sidebar row, one palette command and one settings page; polls its backend once a minute for the unread count and pop-ups; keeps its view choices and the pop-up settings in `ctx.storage`; reads `host.pluginDecisions` (read only) to see whether Advanced Inbox is on.
 - **Commands run:** none.
 - **Core modules used:** `hermes_constants` (`get_hermes_home`, `get_default_hermes_root`), `hermes_cli.config` (`load_config_readonly`), `agent.secret_scope.get_secret` and `hermes_cli.plugin_events.broadcast_plugin_event`. No private Hermes internals.
 

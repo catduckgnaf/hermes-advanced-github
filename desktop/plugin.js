@@ -2,7 +2,7 @@
 // Data and actions go through this plugin's backend (dashboard/plugin_api.py at /api/plugins/advanced-github/),
 // which polls GitHub and writes read, done and unsubscribe back to it. Links open in the default browser.
 import {
-  atom, Badge, Button, EmptyState, ErrorState, GlyphSpinner, host, ListRow, PALETTE_AREA, pluginSettingsHref,
+  atom, Badge, Button, ConfirmDialog, EmptyState, ErrorState, GlyphSpinner, host, ListRow, PALETTE_AREA, pluginSettingsHref,
   queryClient, relativeTime, ROUTES_AREA, SegmentedControl, SIDEBAR_NAV_AREA, useMutation, useQuery, useValue
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
@@ -27,6 +27,10 @@ const REASON = { review_requested: 'review requested', mention: 'mentioned', tea
   invitation: 'invitation', member_feature_requested: 'feature request' }
 const IMPORTANT = new Set(['review_requested', 'mention', 'team_mention', 'assign', 'security_alert', 'approval_requested'])
 const POPUPS = [{ id: 'off', label: 'Off' }, { id: 'important', label: 'Important' }, { id: 'everything', label: 'Everything' }]
+// Advanced Inbox shows the same activity, so pop-ups would double up. Auto hides them while it is on; the other two
+// are the override for when it cannot be detected or when both are wanted.
+const INBOX_ID = 'advanced-inbox'
+const INBOX_PREFS = [{ id: 'auto', label: 'Auto' }, { id: 'suppress', label: 'Always hide' }, { id: 'keep', label: 'Always show' }]
 
 // Disk plugins are not scanned by Tailwind: layout lives here, colors come from theme variables only.
 const CSS = `
@@ -59,9 +63,12 @@ const CSS = `
 .agh-num{width:110px}
 .agh-save{display:flex;gap:8px;align-items:center}
 .agh-ok{font-size:12px;color:var(--ui-text-tertiary)}
+.agh-gates{list-style:none;margin:8px 0 0;padding:0;font-size:12px;color:var(--ui-text-secondary);display:flex;flex-direction:column;gap:2px}
 `
 
 const $popups = atom('important')
+const $inboxPopups = atom('auto')
+const $inboxState = atom('unknown')
 
 function ago(seconds) {
   return seconds ? relativeTime(seconds * 1000) : ''
@@ -86,7 +93,7 @@ function PrBadges({ pr }) {
   ]
 }
 
-function Thread({ ctx, t, act, busy }) {
+function Thread({ ctx, t, act, busy, review }) {
   const send = action => act({ thread: t.id, action })
   const go = () => {
     open(ctx, t.url)
@@ -111,11 +118,156 @@ function Thread({ ctx, t, act, busy }) {
         onClick: () => send('done'), children: 'Done' }),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
         onClick: () => send('mute'), children: 'Unsubscribe' })
-    ] })
+    ] }),
+    t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review,
+      pr: { repo: t.pr.repo, number: t.pr.number, author: t.pr.author, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos } })
   ] })
 }
 
-function PullRequest({ ctx, pr }) {
+// Review and agent work for an open pull request. The backend only plans (which account, which session or
+// profile, what to say); this sends the prompt through the composer, as if typed, so nothing reaches GitHub
+// except through the agent that receives it.
+const wait = (ctx, ms) => new Promise(resolve => { ctx.setTimeout(resolve, ms) })
+
+async function submitTo(ctx, address, prompt) {
+  for (let i = 0; i < 6; i++) {
+    if (host.composer.submit(address, prompt)) return true
+    await wait(ctx, 350 * (i + 1))
+  }
+  return false
+}
+
+async function freshChat(ctx, profile, prompt) {
+  host.newChat(profile)
+  await wait(ctx, 300)
+  if (await submitTo(ctx, 'new', prompt)) return true
+  // Could not send: leave the text in the draft for the user to send.
+  return (await host.composer.setDraft('new', prompt)) ? 'draft' : false
+}
+
+// Where a plan goes: the recorded session when there is one, else (or when it can no longer be opened) the
+// fallback profile in a fresh chat.
+async function dispatch(ctx, plan) {
+  const { target, prompt } = plan
+  if (target.type === 'session') {
+    try {
+      await host.openSession(target.session_id, { profile: target.profile })
+      if (await submitTo(ctx, target.session_id, prompt)) return { ok: true, where: 'session' }
+    } catch { /* the session is gone: use the fallback */ }
+    const out = await freshChat(ctx, plan.fallback.profile, prompt)
+    return { ok: !!out, where: 'fallback', draft: out === 'draft' }
+  }
+  const out = await freshChat(ctx, target.profile, prompt)
+  return { ok: !!out, where: 'profile', draft: out === 'draft' }
+}
+
+async function runPlan(ctx, path, body) {
+  let plan
+  try {
+    plan = await ctx.rest(path, { method: 'POST', body })
+  } catch (err) {
+    host.notifyError(err, 'Could not prepare that')
+    return false
+  }
+  if (!plan || !plan.ok) {
+    host.notify({ kind: 'info', message: plan?.message || 'Nothing was sent.' })
+    return false
+  }
+  const res = await dispatch(ctx, plan)
+  host.notify({ kind: res.ok ? 'info' : 'error',
+    message: !res.ok ? 'Could not open a chat to send that.'
+      : res.draft ? 'The text is in the composer: press Enter to send it.'
+      : res.where === 'fallback' ? `That session could not be opened; sent to ${plan.fallback.profile}.` : plan.message })
+  return res.ok
+}
+
+// The accounts that may review this pull request: configured ones, minus whichever opened it.
+function reviewChoices(review, author) {
+  const who = String(author || '').toLowerCase()
+  return (review?.accounts || []).filter(a => a.id.toLowerCase() !== who)
+}
+
+// The account Review uses without being asked: the configured default when it is eligible, the only eligible
+// account, or (when the default opened the pull request) the first eligible alternate. null means "choose".
+function defaultReviewer(review, eligible) {
+  const def = String(review?.default || '').toLowerCase()
+  const byDefault = eligible.find(a => a.id.toLowerCase() === def)
+  if (byDefault) return byDefault
+  if (eligible.length === 1) return eligible[0]
+  return def && eligible.length ? eligible[0] : null
+}
+
+function PrActions({ ctx, pr, review }) {
+  // Review is one button. It uses this profile's default reviewer; with one eligible account that account; and
+  // an account that opened the pull request is never offered. A small "As…" picker overrides it for this pull
+  // request only. The server applies the same rule and stays the authority.
+  const eligible = reviewChoices(review, pr.author)
+  const [picking, setPicking] = useState(false)
+  const [override, setOverride] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [merge, setMerge] = useState(null)
+  const auto = defaultReviewer(review, eligible)
+  const asked = eligible.some(a => a.id === override) ? override : ''
+  const target = asked || auto?.id || ''
+  const base = { repo: pr.repo, number: pr.number }
+  const run = async (path, body, after) => {
+    setBusy(true)
+    try {
+      if (await runPlan(ctx, path, body)) after?.()
+    } finally {
+      setBusy(false)
+    }
+  }
+  // Merge: read the live gates first; the dialog opens only when they all hold, and the merge call carries the
+  // exact head that was checked plus the confirmation.
+  const startMerge = async () => {
+    setBusy(true)
+    try {
+      const check = await ctx.rest('/merge-check', { method: 'POST', body: base })
+      if (!check?.ok || !check.can_merge) {
+        host.notify({ kind: 'info', message: check?.message || 'Not ready to merge.' })
+      } else {
+        setMerge(check)
+      }
+    } catch (err) {
+      host.notifyError(err, 'Could not check that pull request')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const confirmMerge = async () => {
+    const res = await ctx.rest('/merge', { method: 'POST', body: { ...base, head: merge.head, confirmed: true } })
+    if (!res?.ok) throw new Error(res?.message || 'GitHub did not merge it.')
+    host.notify({ kind: 'info', message: `${pr.repo}#${pr.number} merged.` })
+    queryClient.invalidateQueries({ queryKey: KEY })
+  }
+  return jsxs('div', { className: 'agh-actions', children: [
+    jsx(Button, { size: 'sm', variant: 'outline', disabled: busy || !eligible.length,
+      title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
+        : target ? `Ask for one review as ${target}. Nothing is posted until the agent does it.` : 'Choose which account reviews',
+      onClick: () => (target ? run('/review-plan', { ...base, ...(asked ? { account: asked } : {}) }, () => setPicking(false))
+        : setPicking(true)),
+      children: target ? `Review as ${target}` : 'Review' }),
+    eligible.length > 1 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, 'aria-expanded': picking,
+      title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'As…' }),
+    pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
+      title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings',
+      onClick: () => run('/agent-plan', base), children: 'Work on comments' }),
+    (pr.mine || pr.in_my_repos) && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
+      title: 'Merge it, only when CI is green on its current head, it is approved and nothing is unresolved',
+      onClick: startMerge, children: 'Merge' }),
+    picking && eligible.length > 1 && jsx(SegmentedControl, { value: target, onChange: id => { setOverride(id) },
+      options: eligible.map(a => ({ id: a.id, label: a.id })) }),
+    merge && jsx(ConfirmDialog, { open: true, destructive: true, onClose: () => setMerge(null), onConfirm: confirmMerge,
+      title: `Merge ${pr.repo}#${pr.number}?`, confirmLabel: `Merge (${merge.method})`, busyLabel: 'Merging',
+      description: `${merge.title} into ${merge.base || 'the base branch'}, at ${merge.head.slice(0, 8)}. ` +
+        'This cannot be undone from here. GitHub refuses it if anything changed since this check.',
+      children: jsx('ul', { className: 'agh-gates', children: merge.gates.map(g =>
+        jsx('li', { key: g.id, children: `✓ ${g.label}` })) }) })
+  ] })
+}
+
+function PullRequest({ ctx, pr, review }) {
   const go = () => open(ctx, pr.url)
   return jsxs('article', { className: 'agh-row', 'data-unread': true, children: [
     jsxs('div', { className: 'agh-main', role: 'link', tabIndex: 0, title: pr.url, onClick: go,
@@ -126,7 +278,8 @@ function PullRequest({ ctx, pr }) {
           jsx('span', { children: [`${pr.repo}#${pr.number}`, pr.author ? `by ${pr.author}` : '', ago(pr.updated_at)]
             .filter(Boolean).join(' · ') })
         ] })
-      ] })
+      ] }),
+    pr.state === 'open' && jsx(PrActions, { ctx, review, pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
   ] })
 }
 
@@ -157,7 +310,7 @@ function Inbox({ ctx, data, category, setCategory, view }) {
       description: category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
-      jsx(Thread, { ctx, t, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
+      jsx(Thread, { ctx, t, review: data?.review, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
   }
   return [jsx('div', { children: bar }, 'bar'), jsx('div', { children: body }, 'body')]
 }
@@ -173,7 +326,7 @@ function PullRequests({ ctx, data }) {
   }
   return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
     jsx('div', { className: 'agh-group', children: `${title} · ${rows.length}` }, `${title}-h`),
-    ...rows.map(pr => jsx(PullRequest, { ctx, pr }, `${title}-${pr.key}`))
+    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review }, `${title}-${pr.key}`))
   ]) })
 }
 
@@ -183,7 +336,7 @@ function GitHubPage({ ctx }) {
     return CATEGORIES.some(c => c.id === saved) ? saved : 'all'
   })
   const [view, setView] = useState(() => ctx.storage.get('view', 'unread'))
-  const [showSettings, setShowSettings] = useState(false)
+  const [screen, setScreen] = useState('main')
   const keep = (set, k) => v => { set(v); ctx.storage.set(k, v) }
   const query = useQuery({
     queryKey: [...KEY, view, category],
@@ -208,8 +361,7 @@ function GitHubPage({ ctx }) {
       : '' }),
     (query.isFetching || refresh.isPending) && jsx(GlyphSpinner, { ariaLabel: 'Refreshing' }),
     jsx(Button, { size: 'sm', variant: 'ghost', disabled: refresh.isPending, onClick: () => refresh.mutate(), children: 'Refresh' }),
-    jsx(Button, { size: 'sm', variant: showSettings ? 'secondary' : 'ghost', onClick: () => setShowSettings(v => !v),
-      'aria-pressed': showSettings, children: 'Settings' }),
+    jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => setScreen('settings'), children: 'Settings' }),
     jsx(SegmentedControl, { value: view, onChange: keep(setView, 'view'),
       options: [{ id: 'unread', label: 'Unread' }, { id: 'all', label: 'All' }] })
   ] })
@@ -228,43 +380,113 @@ function GitHubPage({ ctx }) {
   const foot = data && jsx('div', { className: 'agh-foot', children:
     `GitHub has no webhook for notifications, so the gateway checks every ${data.interval}s or so. ` +
     'Read, Done and Unsubscribe change your inbox on github.com too.' })
-  return jsx('div', { className: 'agh', children: jsxs('div', { className: 'agh-inner', children: [head,
-    showSettings && jsx('div', { className: 'agh-panel', children: jsx(Settings, { ctx, inPage: true }) }), note, body, foot] }) })
+  // Settings is its own screen with Save and Cancel; the main page above keeps its state while it is open.
+  if (screen === 'settings') {
+    return jsx('div', { className: 'agh', children: jsx('div', { className: 'agh-inner', children:
+      jsx(SettingsForm, { ctx, onClose: () => setScreen('main') }) }) })
+  }
+  return jsx('div', { className: 'agh', children: jsxs('div', { className: 'agh-inner', children: [head, note, body, foot] }) })
 }
 
 const SETTINGS_KEY = [ID, 'settings']
 
-// One settings view, in the page (Settings button) and under Settings ▸ Plugins. Pop-ups live on this
-// computer; the rest is the active profile's plugin settings, shown read only and edited in Hermes' own form.
-function Settings({ ctx, inPage }) {
-  const mode = useValue($popups)
+// Pop-up choices live on this computer (ctx.storage). They are edited as a draft and written only by Save;
+// Cancel, and Back after a confirmation, throw the draft away.
+const validMode = v => (POPUPS.some(p => p.id === v) ? v : 'important')
+const validInboxPref = v => (INBOX_PREFS.some(p => p.id === v) ? v : 'auto')
+const readSettings = ctx => ({ popups: validMode(ctx.storage.get('popups', 'important')),
+  inboxPopups: validInboxPref(ctx.storage.get('inboxPopups', 'auto')) })
+const settingsDirty = (a, b) => a.popups !== b.popups || a.inboxPopups !== b.inboxPopups
+function saveSettings(ctx, draft) {
+  const next = { popups: validMode(draft.popups), inboxPopups: validInboxPref(draft.inboxPopups) }
+  ctx.storage.set('popups', next.popups)
+  ctx.storage.set('inboxPopups', next.inboxPopups)
+  $popups.set(next.popups)
+  $inboxPopups.set(next.inboxPopups)
+  return next
+}
+
+// Whether Advanced Inbox is on, from the host's read-only plugin on/off map. An id the user never decided on
+// follows the plugin's own default, and Advanced Inbox ships switched off. 'unknown' when the host has no such map.
+function inboxState() {
+  try {
+    const decisions = host.pluginDecisions
+    if (!decisions || typeof decisions.get !== 'function') return 'unknown'
+    return (decisions.get() || {})[INBOX_ID] === true ? 'on' : 'off'
+  } catch {
+    return 'unknown'
+  }
+}
+const suppressedByInbox = (pref, state) => pref === 'suppress' || (pref === 'auto' && state === 'on')
+
+function wantsPopup(t, mode) {
+  if (mode === 'everything') return true
+  return mode === 'important' && Boolean(IMPORTANT.has(t.reason) || (t.pr && t.pr.ci === 'failure' && t.reason === 'author'))
+}
+const popupFor = (t, mode, pref, state) => !suppressedByInbox(pref, state) && wantsPopup(t, mode)
+
+const INBOX_NOTE = {
+  on: 'Advanced Inbox is on in this app.',
+  off: 'Advanced Inbox is not on in this app.',
+  unknown: 'This version of Hermes does not say whether Advanced Inbox is on, so Auto cannot tell. Choose Always hide or Always show.'
+}
+
+// One settings form, as its own screen in the page (Back, Save, Cancel) and under Settings ▸ Plugins (Save,
+// Cancel). Nothing is written until Save. The token and the profile's polling settings are not edited here: the
+// token goes through Hermes' own secure Set flow, so this only shows whether it is set.
+function SettingsForm({ ctx, onClose }) {
+  const saved = { popups: useValue($popups), inboxPopups: useValue($inboxPopups) }
+  const inbox = useValue($inboxState)
   const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => ctx.rest('/settings') })
+  const [draft, setDraft] = useState(saved)
+  const [confirmBack, setConfirmBack] = useState(false)
   const data = query.data
-  const edit = () => host.navigate(pluginSettingsHref(ID))
+  const dirty = settingsDirty(draft, saved)
+  const close = () => { if (onClose) onClose() }
+  const cancel = () => { setDraft(saved); setConfirmBack(false); close() }
+  const save = () => {
+    saveSettings(ctx, draft)
+    host.notify({ kind: 'info', message: 'Advanced GitHub settings saved.' })
+    close()
+  }
   const show = v => (v === true ? 'On' : v === false ? 'Off' : String(v ?? ''))
   return jsxs('div', { className: 'agh-settings', children: [
+    jsxs('div', { className: 'agh-bar', children: [
+      onClose && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => (dirty ? setConfirmBack(true) : close()), children: 'Back' }),
+      jsx('h3', { children: 'Advanced GitHub settings' })
+    ] }),
     jsx('h3', { children: 'Pop-up notifications' }),
     jsx('p', { children: 'A Windows or macOS notification when something new reaches your GitHub inbox while you are away ' +
       'from Hermes. Important: review requests, mentions, assignments, security alerts and your pull requests turning red. ' +
       "The app's own Settings ▸ Notifications ▸ Plugin notifications switch must be on too." }),
-    jsx(SegmentedControl, { value: mode, options: POPUPS, onChange: id => { $popups.set(id); ctx.storage.set('popups', id) } }),
+    jsx(SegmentedControl, { value: draft.popups, options: POPUPS, onChange: id => setDraft(d => ({ ...d, popups: id })) }),
+    jsx('h3', { children: 'When Advanced Inbox is on' }),
+    jsx('p', { children: 'Advanced Inbox shows the same activity, so pop-ups from both would double up. Auto hides GitHub ' +
+      'pop-ups while Advanced Inbox is on and shows them otherwise. Always hide and Always show override Auto.' }),
+    jsx(SegmentedControl, { value: draft.inboxPopups, options: INBOX_PREFS, onChange: id => setDraft(d => ({ ...d, inboxPopups: id })) }),
+    jsx('p', { className: 'agh-ok', children: `${INBOX_NOTE[inbox] || INBOX_NOTE.unknown} With these choices GitHub pop-ups are ` +
+      `${draft.popups === 'off' || suppressedByInbox(draft.inboxPopups, inbox) ? 'not shown' : 'shown'}.` }),
     jsx('h3', { children: 'Account and polling (this profile)' }),
     query.isError || (data && !data.ok)
       ? jsx('p', { children: data?.message || 'Settings unavailable: the backend did not answer for this profile.' })
       : !data ? jsx(GlyphSpinner, { ariaLabel: 'Loading settings' })
       : jsxs('div', { children: [
-        jsx(ListRow, { title: 'GitHub token', description: 'GITHUB_TOKEN for this profile: a classic token with notifications and repo.',
-          action: jsx(Badge, { children: data.token_set ? 'Set' : 'Missing' }) }),
+        jsx(ListRow, { title: 'GitHub token', description: 'GITHUB_TOKEN for this profile: a classic token with notifications and repo. ' +
+          "It is set in Hermes' own form, as a secret.", action: jsx(Badge, { children: data.token_set ? 'Set' : 'Missing' }) }),
         ...data.fields.map(f => jsx(ListRow, { key: f.key, title: f.label, action: jsx('span', { className: 'agh-ok', children: show(f.value) }) }))
       ] }),
-    inPage && jsx('div', { className: 'agh-save', children:
-      jsx(Button, { size: 'sm', onClick: edit, children: 'Edit in Settings' }) })
+    onClose && jsx(Button, { size: 'sm', variant: 'outline', disabled: dirty,
+      title: dirty ? 'Save or cancel your changes first' : "Set the token and the profile's settings in Hermes' own form",
+      onClick: () => host.navigate(pluginSettingsHref(ID)), children: 'Edit in Settings' }),
+    jsxs('div', { className: 'agh-save', children: [
+      jsx(Button, { size: 'sm', disabled: !dirty, onClick: save, children: 'Save' }),
+      jsx(Button, { size: 'sm', variant: 'ghost', onClick: cancel, children: 'Cancel' }),
+      dirty && jsx('span', { className: 'agh-ok', children: 'Unsaved changes' })
+    ] }),
+    confirmBack && jsx(ConfirmDialog, { open: true, destructive: true, title: 'Discard changes?',
+      description: 'Your unsaved settings changes will be lost.', confirmLabel: 'Discard',
+      onClose: () => setConfirmBack(false), onConfirm: cancel })
   ] })
-}
-
-function wantsPopup(t, mode) {
-  if (mode === 'everything') return true
-  return mode === 'important' && (IMPORTANT.has(t.reason) || (t.pr && t.pr.ci === 'failure' && t.reason === 'author'))
 }
 
 export default {
@@ -277,14 +499,22 @@ export default {
     style.textContent = CSS
     document.head.append(style)
     ctx.onDispose(() => style.remove())
-    $popups.set(ctx.storage.get('popups', 'important'))
+    const saved = readSettings(ctx)
+    $popups.set(saved.popups)
+    $inboxPopups.set(saved.inboxPopups)
+    const syncInbox = () => $inboxState.set(inboxState())
+    syncInbox()
+    try { // follows the user turning Advanced Inbox on or off, where the host offers the map
+      const stop = host.pluginDecisions?.subscribe?.(syncInbox)
+      if (typeof stop === 'function') ctx.onDispose(stop)
+    } catch { /* detection stays as read at start-up */ }
 
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(GitHubPage, { ctx }) },
       { id: 'open', area: PALETTE_AREA, data: { id: `${ID}.open`, label: 'Open GitHub notifications',
         keywords: ['github', 'notifications', 'pull requests', 'pr', 'issues', 'ci'], run: () => host.navigate(PATH) } }
     ])
-    ctx.registerSettingsPage({ id: 'github', title: 'Advanced GitHub', icon: 'github', render: () => jsx(Settings, { ctx }) })
+    ctx.registerSettingsPage({ id: 'github', title: 'Advanced GitHub', icon: 'github', render: () => jsx(SettingsForm, { ctx }) })
 
     // Sidebar row after Advanced Inbox (51), with the unread count; re-registered when it changes.
     let disposeNav = () => {}
@@ -312,8 +542,10 @@ export default {
       const current = new Set((res?.threads || []).map(t => `${t.id}:${t.updated_at}`))
       if (seen) {
         const mode = $popups.get()
+        const pref = $inboxPopups.get()
+        const state = inboxState() // read now: the user may have turned Advanced Inbox on or off since start-up
         for (const t of res?.threads || []) {
-          if (!seen.has(`${t.id}:${t.updated_at}`) && wantsPopup(t, mode)) {
+          if (!seen.has(`${t.id}:${t.updated_at}`) && popupFor(t, mode, pref, state)) {
             ctx.os.notify({ title: t.title || t.repo, body: [t.repo, REASON[t.reason] || t.reason].filter(Boolean).join(' · '),
               activate: PATH })
           }

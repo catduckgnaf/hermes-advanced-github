@@ -14,8 +14,10 @@ requires_hermes: ">=1.0.0"
 provides_tools: []
 hooks:
   - on_kanban_dispatch_tick
+  - post_tool_call
 provides_hooks:
   - on_kanban_dispatch_tick
+  - post_tool_call
 provides_cli_commands:
   - advanced-github
 config_schema:
@@ -39,3 +41,28 @@ config_schema:
     label: Share one mirror across profiles
     description: Off keeps this profile's GitHub mirror in its own home. On uses one mirror under the root home, shared with every profile that also turns this on.
     default: false
+  review_account:
+    type: string
+    label: Default reviewer login
+    description: The GitHub login the Review button uses by default in this profile (for example your dedicated review account). Leave empty to use only this profile's own login. A login only, never a credential; the agent that runs the review uses the one it already has.
+    default: ""
+  review_accounts:
+    type: string
+    label: More reviewer logins
+    description: Other GitHub logins this profile may review as, comma separated. They appear under "As…" on a pull request. This profile's own login is always offered too.
+    default: ""
+  review_profile:
+    type: string
+    label: Profile that runs reviews
+    description: The Hermes profile a Review request is sent to.
+    default: coding
+  merge_method:
+    type: string
+    label: Merge method
+    description: "squash (default), merge or rebase. Used by the Merge action; GitHub refuses a method the repository does not allow."
+    default: squash
+  fallback_profile:
+    type: string
+    label: Profile for pull requests Hermes did not open
+    description: Where "Work on comments" goes when no Hermes session is recorded as the one that opened the pull request.
+    default: coding

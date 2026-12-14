@@ -1,5 +1,6 @@
 """The mirror against a fake GitHub: polling, categories, pull request state, and actions."""
 import json
+import re
 import sys
 
 import pytest
@@ -34,6 +35,7 @@ class FakeGitHub:
         self.calls = []
         self.not_modified = False
         self.status = None
+        self.live = {}         # "owner/name#n" -> live state for GET /repos/o/r/pulls/n (default open)
 
     def __call__(self, method, url, headers, body):
         path = url[len(API):]
@@ -41,7 +43,7 @@ class FakeGitHub:
         if self.status:
             return self.status, {}, b'{"message": "nope"}'
         if path == "/user":
-            return 200, {}, json.dumps({"login": "catduck"}).encode()
+            return 200, {}, json.dumps({"login": getattr(self, "login", "catduck")}).encode()
         if path.startswith("/notifications?"):
             if self.not_modified and "If-Modified-Since" in headers:
                 return 304, {"x-poll-interval": "60"}, b""
@@ -59,9 +61,13 @@ class FakeGitHub:
                 data["mine"] = {"nodes": self.mine}
                 data["review"] = {"nodes": self.review}
             if "owned: search" in q["query"]:
-                assert q["variables"]["q_owned"].endswith("user:catduck -author:@me")
+                assert q["variables"]["q_owned"].endswith(f"user:{getattr(self, 'login', 'catduck')} -author:@me")
                 data["owned"] = {"nodes": self.owned}
             return 200, {}, json.dumps({"data": data}).encode()
+        m = re.match(r"^/repos/([^/]+/[^/]+)/pulls/(\d+)$", path)
+        if method == "GET" and m:
+            state = self.live.get(f"{m.group(1)}#{m.group(2)}", "open")
+            return (200, {}, json.dumps({"state": state}).encode()) if state else (200, {}, b"{}")
         return 204, {}, b""
 
 
