@@ -41,6 +41,11 @@ config_schema:
     label: Share one mirror across profiles
     description: Off keeps this profile's GitHub mirror in its own home. On uses one mirror under the root home, shared with every profile that also turns this on.
     default: false
+  ignored_repositories:
+    type: string
+    label: Ignored repositories
+    description: Comma or space separated owner/repo names to hide from this profile's inbox and pull request views. Empty by default. Hidden repositories are not changed on GitHub.
+    default: ""
   review_account:
     type: string
     label: Default reviewer login
@@ -61,6 +66,26 @@ config_schema:
     label: Merge method
     description: "squash (default), merge or rebase. Used by the Merge action; GitHub refuses a method the repository does not allow."
     default: squash
+  auto_repos:
+    type: string
+    label: "Automation: repositories and steps"
+    description: "Off by default. Space or comma separated owner/repo:step+step, with steps review (watch the existing scheduled review, which stays the only reviewer), own-review (this plugin is the reviewer; also needs auto_review_released), work (send findings to the agent) and merge (merge when every gate holds). Example: catduckgnaf/app:review+work+merge."
+    default: ""
+  auto_paused:
+    type: string
+    label: "Automation: paused"
+    description: "owner/repo to pause every step for that repository, or owner/repo:step to pause one. Takes effect on the next pass."
+    default: ""
+  auto_review_released:
+    type: string
+    label: "Automation: repositories whose scheduled review is switched off"
+    description: "owner/repo list. own-review runs only for a repository listed here, which says the existing scheduled review no longer covers it, so exactly one reviewer runs. Switch the scheduled review off in the same step; this plugin cannot do that."
+    default: ""
+  auto_work_rounds:
+    type: integer
+    label: "Automation: most rounds of work per pull request"
+    description: "After this many automatic Work on comments sends on one pull request (1 to 10) it stops and leaves the rest to a person."
+    default: 3
   fallback_profile:
     type: string
     label: Profile for pull requests Hermes did not open

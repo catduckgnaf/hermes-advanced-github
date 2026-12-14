@@ -36,13 +36,23 @@ SCHEMA_VERSION = "3"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
-DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False,
+DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ignored_repositories": "",
             # Who the page hands agent work to: a profile for pull requests Hermes did not open, the profile that
             # runs reviews, and the GitHub logins a review can be made as. ``review_account`` is the default and
             # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
             # offered too. Empty means "none configured": the token's own login is then the only choice.
             "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
-            "merge_method": "squash"}
+            "merge_method": "squash",
+            # Optional per repository automation, all off until a repository is listed (see ``auto_config``).
+            "auto_repos": "", "auto_paused": "", "auto_work_rounds": 3, "auto_review_released": ""}
+AUTO_STEPS = ("review", "own-review", "work", "merge")
+AUTO_STALE = 600       # seconds before an interrupted claim may be taken again (nothing is sent before a claim settles)
+AUTO_RETRY = 300       # seconds before a failed action is tried again
+AUTO_ATTEMPTS = 3      # tries per repository, pull request, head and step
+AUTO_EVERY = 60        # seconds between automation passes
+AUTO_PAGE = 50         # open pull requests read per GraphQL page
+AUTO_MAX_PAGES = 20    # pages per repository per pass (1000 pull requests); more is reported, never skipped quietly
+AUTO_KEEP = 30 * 86400
 PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
@@ -75,9 +85,22 @@ PR_FIELDS = """fragment P on PullRequest { number title url state isDraft review
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
-  state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision
+  state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision author { login }
+  latestOpinionatedReviews(first: 50) { nodes { state author { login } commit { oid } } }
   reviewThreads(first: 100) { totalCount nodes { isResolved } }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }"""
+# Open pull requests of one opted-in repository with what automation decides on: the head, every review's commit,
+# unresolved threads and the CI rollup of the head commit.
+AUTO_QUERY = """query($o: String!, $n: String!, $f: Int!, $after: String) { repository(owner: $o, name: $n) {
+  pullRequests(states: OPEN, first: $f, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pageInfo { hasNextPage endCursor } nodes {
+    number title isDraft headRefOid author { login } reviewDecision
+    reviews(last: 50) { nodes { state author { login } commit { oid } } }
+    reviewThreads(first: 100) { totalCount nodes { isResolved } }
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } } }"""
+# The live state of one pull request, read just before a queued send is handed over.
+AUTO_HEAD_QUERY = """query AutoHead($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) {
+  pullRequest(number: $p) { state headRefOid } } }"""
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
 MERGE_METHODS = ("squash", "merge", "rebase")
 
@@ -160,6 +183,56 @@ def review_logins(conf: dict) -> list:
             seen.add(value.lower())
             out.append(value)
     return out[:8]
+
+
+def _tokens(raw: Any) -> list:
+    return [str(v).strip() for v in (raw if isinstance(raw, (list, tuple)) else re.split(r"[,\s;]+", str(raw or ""))) if str(v).strip()]
+
+
+def auto_config(conf: dict) -> dict:
+    """Per repository automation from ``auto_repos`` (``owner/repo:step+step``, steps ``review``, ``own-review``,
+    ``work``, ``merge``) minus ``auto_paused`` (``owner/repo`` for every step, or ``owner/repo:step``). Keyed by the
+    lower-cased repository. Nothing listed means nothing runs. ``own-review`` (this plugin is the runner) replaces
+    ``review`` (the existing scheduled review is the runner and the plugin only watches it): never both."""
+    out: dict = {}
+    for token in _tokens(conf.get("auto_repos")):
+        repo, _, rest = token.partition(":")
+        steps = [s for s in re.split(r"[+|]", rest) if s in AUTO_STEPS]
+        if not REPO_RE.match(repo) or not steps:
+            continue
+        entry = out.setdefault(repo.lower(), {"repo": repo, "steps": [], "paused": set()})
+        entry["steps"] += [s for s in steps if s not in entry["steps"]]
+    for entry in out.values():
+        if "own-review" in entry["steps"] and "review" in entry["steps"]:
+            entry["steps"].remove("review")
+    for token in _tokens(conf.get("auto_paused")):
+        repo, _, rest = token.partition(":")
+        entry = out.get(repo.lower())
+        if entry:
+            entry["paused"] |= {s for s in re.split(r"[+|]", rest) if s in AUTO_STEPS} if rest else set(AUTO_STEPS)
+    return out
+
+
+def auto_active(entry: dict) -> list:
+    """The enabled steps of one repository that are not paused. Pausing ``review`` pauses ``own-review`` too."""
+    paused = set(entry.get("paused") or ())
+    return [s for s in entry.get("steps") or [] if s not in paused and not (s == "own-review" and "review" in paused)]
+
+
+def auto_work_rounds(conf: dict) -> int:
+    return _int(conf.get("auto_work_rounds"), 3, 1, 10)
+
+
+def ignored_repositories(conf: dict) -> set[str]:
+    """Configured ``owner/repo`` names, normalized for case and whitespace."""
+    raw = conf.get("ignored_repositories")
+    values = raw if isinstance(raw, (list, tuple, set)) else re.split(r"[,\s]+", str(raw or ""))
+    return {value.strip().lower() for value in values if isinstance(value, str) and value.strip()}
+
+
+def is_ignored_repo(conf: dict, repo: Any) -> bool:
+    """Whether ``repo`` is hidden by this profile's opt-in ignore list."""
+    return str(repo or "").strip().lower() in ignored_repositories(conf)
 
 
 def profile_name() -> str:
@@ -585,7 +658,7 @@ class Mirror:
     def pr_row(self, repo: str, number: int) -> Optional[dict]:
         """One mirrored pull request by repository and number, or ``None`` when the mirror does not know it."""
         r = self.db.execute("SELECT * FROM pr WHERE key=?", (f"{repo}#{number}",)).fetchone()
-        return dict(r) if r else None
+        return dict(r) if r and not is_ignored_repo(self.conf, repo) else None
 
     def live_pr_state(self, repo: str, number: int) -> str:
         """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``),
@@ -614,6 +687,10 @@ class Mirror:
         total = int(threads.get("totalCount") or 0)
         unresolved = sum(1 for t in (threads.get("nodes") or []) if not (t or {}).get("isResolved"))
         decision, state = str(pr.get("reviewDecision") or ""), str(pr.get("mergeStateStatus") or "")
+        author = str(((pr.get("author") or {}).get("login")) or "").lower()
+        fresh = any(r and r.get("state") == "APPROVED" and ((r.get("commit") or {}).get("oid") == head)
+                    and str((r.get("author") or {}).get("login") or "").lower() not in ("", author)
+                    for r in ((pr.get("latestOpinionatedReviews") or {}).get("nodes") or []))
         gates = [
             _gate("open", "Open and ready", pr.get("state") == "OPEN" and not pr.get("isDraft"),
                   "Draft pull requests are not merged." if pr.get("isDraft") else f"State {pr.get('state')}."),
@@ -622,6 +699,8 @@ class Mirror:
             _gate("approval", "Approved", decision == "APPROVED",
                   {"CHANGES_REQUESTED": "Changes are requested.", "REVIEW_REQUIRED": "A required review is missing.",
                    "": "No approving review is recorded."}.get(decision, f"Review decision {decision}.")),
+            _gate("fresh", "Approved on this exact head by someone other than the author", fresh,
+                  "No approval from another account is recorded on this head (an older head's approval does not count)."),
             _gate("threads", "No unresolved review findings", total <= 100 and unresolved == 0,
                   f"{unresolved} unresolved thread(s)." if total <= 100 else "More than 100 threads; not verified."),
             _gate("protection", "Branch protection satisfied", state == "CLEAN" and pr.get("mergeable") == "MERGEABLE",
@@ -648,6 +727,8 @@ class Mirror:
         out = []
         for r in self.db.execute(f"SELECT * FROM thread WHERE {where} ORDER BY updated_at DESC"):
             d = dict(r)
+            if is_ignored_repo(self.conf, d["repo"]):
+                continue
             d["unread"], d["private"] = bool(d["unread"]), bool(d["private"])
             d["pr_key"] = pr_key_of(d["api_url"])
             pr = prs.get(d["pr_key"]) or {}
@@ -665,7 +746,8 @@ class Mirror:
         no approval or changes requested yet), ``my_repos`` (opened by others in yours) and ``review`` (your
         review requested elsewhere)."""
         login = (self.meta("login") or "").lower()
-        rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' ORDER BY updated_at DESC")]
+        rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' ORDER BY updated_at DESC")
+                if not is_ignored_repo(self.conf, r["repo"])]
         for r in rows:
             r["draft"] = bool(r["draft"])
         theirs = lambda r: r["repo"].split("/", 1)[0].lower() != login
@@ -679,6 +761,8 @@ class Mirror:
         total = 0
         for r in self.db.execute("SELECT * FROM thread"):
             d = dict(r)
+            if is_ignored_repo(self.conf, d["repo"]):
+                continue
             total += 1
             if d["unread"]:
                 d["pr_key"] = pr_key_of(d["api_url"])
@@ -693,6 +777,9 @@ class Mirror:
         """``read`` (mark read), ``done`` (out of the inbox) or ``mute`` (unsubscribe, then done)."""
         if not THREAD_RE.match(str(thread)):
             return {"ok": False, "message": "Not a GitHub thread id."}
+        row = self.db.execute("SELECT repo FROM thread WHERE id=?", (str(thread),)).fetchone()
+        if row and is_ignored_repo(self.conf, row["repo"]):
+            return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
         if action == "read":
             self._call("PATCH", f"/notifications/threads/{thread}")
             self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (self.clock(), thread))
@@ -711,9 +798,32 @@ class Mirror:
         if repo:
             if not REPO_RE.match(repo):
                 return {"ok": False, "message": "Not a repository name."}
-            self._call("PUT", f"/repos/{repo}/notifications", body={"last_read_at": stamp})
-            n = self.db.execute("UPDATE thread SET unread=0 WHERE repo=? AND unread=1", (repo,)).rowcount
+            if is_ignored_repo(self.conf, repo):
+                return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
+            targets = [repo]
         else:
-            self._call("PUT", "/notifications", body={"last_read_at": stamp})
-            n = self.db.execute("UPDATE thread SET unread=0 WHERE unread=1").rowcount
+            targets, page = set(), 1
+            while True:
+                _, headers, notifications = self._call(
+                    "GET", f"/notifications?all=false&per_page={PAGE}&page={page}")
+                for notification in notifications if isinstance(notifications, list) else []:
+                    repo_name = ((notification.get("repository") or {}).get("full_name") or "")
+                    if REPO_RE.match(repo_name) and not is_ignored_repo(self.conf, repo_name):
+                        targets.add(repo_name)
+                if 'rel="next"' not in (headers.get("link") or ""):
+                    break
+                page += 1
+            targets = sorted(targets)
+        n, completed, failed = 0, 0, []
+        for target in targets:
+            try:
+                self._call("PUT", f"/repos/{target}/notifications", body={"last_read_at": stamp})
+            except GitHubError as exc:
+                failed.append(f"{target}: {exc}")
+                continue
+            completed += 1
+            n += self.db.execute("UPDATE thread SET unread=0 WHERE repo=? AND unread=1", (target,)).rowcount
+        if failed:
+            return {"ok": False, "message": f"Marked notifications read in {completed} repositories; "
+                    f"failed in {len(failed)}: {'; '.join(failed)}"}
         return {"ok": True, "message": f"Marked {n} read on GitHub."}

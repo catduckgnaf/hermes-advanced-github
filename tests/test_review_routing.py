@@ -349,6 +349,9 @@ def test_the_page_sends_through_supported_apis_only():
     assert "host.composer.submit(" in js and "host.openSession(" in js and "host.newChat(" in js
     assert "'/review-plan'" in js and "'/agent-plan'" in js
     assert "Work on comments" in js and "`Review as ${target}`" in js
+    assert "className: 'agh-review-button'" in js
+    assert ".agh-review-button{min-height:44px;" in js
+    assert ".agh-actions{display:flex;flex-wrap:wrap;" in js
     for brittle in ("querySelector", "MutationObserver", "innerHTML", "dispatchEvent", "KeyboardEvent", "localStorage"):
         assert brittle not in js, brittle
     # the review account is chosen from what the backend offers, defaulting to its default
@@ -366,6 +369,9 @@ HEAD = "a" * 40
 def merge_node(**over):
     node = {"state": "OPEN", "isDraft": False, "title": "Mine", "baseRefName": "main", "headRefOid": HEAD,
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+            "author": {"login": "catduck"},
+            "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED", "author": {"login": "duckcatgnaf"},
+                                                    "commit": {"oid": HEAD}}]},
             "reviewThreads": {"totalCount": 1, "nodes": [{"isResolved": True}]},
             "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"state": "SUCCESS"}}}]}}
     node.update(over)
@@ -416,7 +422,7 @@ def test_merge_check_reports_every_gate_and_never_merges(mrg):
     fake, m, _ = mrg
     out = service.merge_check("catduck/app", 7, mirror=m)
     assert out["ok"] and out["can_merge"] and out["head"] == HEAD and out["method"] == "squash"
-    assert [g["id"] for g in out["gates"]] == ["open", "ci", "approval", "threads", "protection"]
+    assert [g["id"] for g in out["gates"]] == ["open", "ci", "approval", "fresh", "threads", "protection"]
     assert all(g["ok"] for g in out["gates"]) and merged(fake) == []
 
 
@@ -470,6 +476,8 @@ def test_confirmed_merge_goes_through_the_normal_endpoint_pinned_to_the_head(mrg
 def test_merge_is_refused_when_the_head_moved_after_confirmation(mrg):
     fake, m, book = mrg
     fake.live = merge_node(headRefOid="d" * 40,
+                           latestOpinionatedReviews={"nodes": [{"state": "APPROVED", "author": {"login": "duckcatgnaf"},
+                                                                "commit": {"oid": "d" * 40}}]},
                            commits={"nodes": [{"commit": {"oid": "d" * 40, "statusCheckRollup": {"state": "SUCCESS"}}}]})
     out = service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)
     assert not out["ok"] and "changed after you confirmed" in out["message"] and merged(fake) == []
@@ -526,11 +534,12 @@ def test_github_errors_become_messages_not_exceptions(mrg):
     assert not service.merge_pr("catduck/app", 7, HEAD, True, mirror=m, origins=book)["ok"]
 
 
-def test_nothing_merges_automatically():
-    """Merge is reachable only from the confirmed route; review, agent planning and the hook never touch it."""
-    src = {n: (ROOT / n).read_text() for n in ("core.py", "service.py", "dashboard/plugin_api.py", "__init__.py", "desktop/plugin.js")}
+def test_merge_is_reachable_only_from_the_confirmed_route_and_the_opt_in_pass():
+    """The button needs the confirmed flag. The only other caller is the opt-in automation pass (``auto.py``), which
+    does nothing for a repository that is not listed; review, agent planning and the hook never touch it."""
+    src = {n: (ROOT / n).read_text() for n in ("core.py", "service.py", "auto.py", "dashboard/plugin_api.py", "__init__.py", "desktop/plugin.js")}
     callers = [n for n, t in src.items() if "merge_pr(" in t or ".merge(" in t]
-    assert sorted(callers) == ["dashboard/plugin_api.py", "service.py"]  # core.py only defines merge()
+    assert sorted(callers) == ["auto.py", "dashboard/plugin_api.py", "service.py"]  # core.py only defines merge()
     service_src = src["service.py"]
     for name in ("review_plan", "agent_plan", "record_origin"):
         body = service_src.split(f"def {name}(")[1].split("\ndef ")[0]
