@@ -570,6 +570,13 @@ class Mirror:
         r = self.db.execute("SELECT * FROM pr WHERE key=?", (f"{repo}#{number}",)).fetchone()
         return dict(r) if r else None
 
+    def live_pr_state(self, repo: str, number: int) -> str:
+        """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``),
+        or ``""`` when GitHub did not say. Callers treat anything but ``open`` as not open."""
+        _, _, out = self._call("GET", f"/repos/{repo}/pulls/{int(number)}")
+        state = str((out or {}).get("state") or "").lower() if isinstance(out, dict) else ""
+        return state if state in ("open", "closed") else ""
+
     # ------------------------------------------------------------------ merging
 
     def merge_gate(self, repo: str, number: int) -> dict:

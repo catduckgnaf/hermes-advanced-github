@@ -129,8 +129,9 @@ def _accounts(m: core.Mirror) -> dict:
 
 
 def _open_pr(m: core.Mirror, repo: Any, number: Any) -> tuple[Optional[dict], str]:
-    """The mirrored open pull request, or why there is none. Only pull requests the mirror already lists can be
-    acted on, so a crafted request cannot point an agent at an arbitrary repository."""
+    """The mirrored open pull request that GitHub also reports open right now, or why there is none. Only pull
+    requests the mirror already lists can be acted on, so a crafted request cannot point an agent at an arbitrary
+    repository, and a pull request closed since the last poll is refused (fail closed when GitHub cannot say)."""
     try:
         n = int(number)
     except (TypeError, ValueError):
@@ -142,6 +143,14 @@ def _open_pr(m: core.Mirror, repo: Any, number: Any) -> tuple[Optional[dict], st
         return None, "This page does not list that pull request yet. Refresh and try again."
     if pr.get("state") != "open":
         return None, "That pull request is not open."
+    # The mirror can be minutes old: ask GitHub now, and refuse when it is closed or the answer is unavailable.
+    try:
+        live = m.live_pr_state(repo, n)
+    except core.GitHubError as exc:
+        return None, f"Could not confirm on GitHub that it is still open ({exc})."
+    if live != "open":
+        return None, ("That pull request is no longer open on GitHub." if live == "closed"
+                      else "Could not confirm on GitHub that it is still open.")
     return pr, ""
 
 

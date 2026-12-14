@@ -96,11 +96,12 @@ def test_review_account_setting_is_validated(env):
 
 # --------------------------------------------------------------------------- safe dispatch
 
-def test_planning_a_review_never_calls_github_and_never_carries_a_token(env):
+def test_planning_a_review_only_reads_github_and_never_carries_a_token(env):
     m, book, _ = env
     before = len(m.fetch.calls)
     plan = service.review_plan("catduck/app", 7, mirror=m, origins=book)
-    assert len(m.fetch.calls) == before  # planning posts nothing and reads nothing
+    new = m.fetch.calls[before:]
+    assert [(c[0], c[1]) for c in new] == [("GET", "/repos/catduck/app/pulls/7")]  # one read of the live state, no write
     assert "t0ken" not in json.dumps(plan)
     assert plan["target"] == {"type": "profile", "profile": "coding"}
     for forbidden in ("approve", "merge", "request changes", "Never print, copy or write a token"):
@@ -289,11 +290,11 @@ def test_agent_work_is_refused_for_unknown_or_closed_and_double_clicks(env):
     assert not closed["ok"] and "not open" in closed["message"]
 
 
-def test_planning_agent_work_never_calls_github(env):
+def test_planning_agent_work_only_reads_github(env):
     m, book, _ = env
     before = len(m.fetch.calls)
     service.agent_plan("catduck/app", 7, mirror=m, origins=book)
-    assert len(m.fetch.calls) == before
+    assert [(c[0], c[1]) for c in m.fetch.calls[before:]] == [("GET", "/repos/catduck/app/pulls/7")]  # read only
 
 
 # --------------------------------------------------------------------------- wiring and the page
@@ -536,3 +537,48 @@ def test_the_page_confirms_before_merging():
     assert "head: merge.head" in js  # the exact head that was checked
     assert js.index("const confirmMerge") < js.index("onConfirm: confirmMerge") and "destructive: true" in js
     assert "'/merge'" not in js.split("function PrActions")[0].split("function runPlan")[0]
+
+
+# --------------------------------------------------------------------------- live state: closed since the last poll
+
+@pytest.mark.parametrize("live", ["closed"])
+def test_review_and_agent_work_refuse_a_pull_request_closed_on_github_since_the_poll(env, live):
+    m, book, _ = env
+    assert m.pr_row("catduck/app", 7)["state"] == "open"  # the mirror still says open
+    m.fetch.live["catduck/app#7"] = live
+    review = service.review_plan("catduck/app", 7, mirror=m, origins=book)
+    agent = service.agent_plan("catduck/app", 7, mirror=m, origins=book)
+    for out in (review, agent):
+        assert not out["ok"] and "no longer open on GitHub" in out["message"] and "prompt" not in out
+    assert not service.merge_check("catduck/app", 7, mirror=m)["ok"]
+    # a refusal must not use up the double-click guard: reopening on GitHub makes the next request work
+    m.fetch.live["catduck/app#7"] = "open"
+    assert service.review_plan("catduck/app", 7, mirror=m, origins=book)["ok"]
+    assert service.agent_plan("catduck/app", 7, mirror=m, origins=book)["ok"]
+
+
+@pytest.mark.parametrize("answer", ["", "draft", None])
+def test_an_unconfirmed_live_state_fails_closed(env, answer):
+    m, book, _ = env
+    m.fetch.live["catduck/app#7"] = answer if answer is not None else ""  # empty or unknown state
+    for out in (service.review_plan("catduck/app", 7, mirror=m, origins=book),
+                service.agent_plan("catduck/app", 7, mirror=m, origins=book)):
+        assert not out["ok"] and "Could not confirm on GitHub" in out["message"]
+
+
+def test_a_failed_live_check_fails_closed_with_a_message_not_an_exception(env):
+    m, book, _ = env
+    m.fetch.status = 500  # GitHub errors on the live read
+    for out in (service.review_plan("catduck/app", 7, mirror=m, origins=book),
+                service.agent_plan("catduck/app", 7, mirror=m, origins=book),
+                service.merge_check("catduck/app", 7, mirror=m)):
+        assert not out["ok"] and "prompt" not in out and out["message"]
+    m.fetch.status = 401
+    assert not service.review_plan("catduck/app", 7, mirror=m, origins=book)["ok"]
+
+
+def test_a_merged_pull_request_is_closed_for_planning(env):
+    m, book, _ = env
+    m.fetch.live["catduck/app#9"] = "closed"  # GitHub reports a merged pull request as closed
+    assert not service.agent_plan("catduck/app", 9, mirror=m, origins=book)["ok"]
+    assert not service.review_plan("catduck/app", 9, mirror=m, origins=book)["ok"]
