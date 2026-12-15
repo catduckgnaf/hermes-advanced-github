@@ -36,7 +36,7 @@ COLUMNS = ("id", "key", "attempt", "action", "repo", "number", "head", "account"
 
 
 def runs_path() -> Path:
-    """``runs.db`` beside ``origins.db`` (under the root home), so every profile sees the same runs."""
+    """The active profile's ``runs.db`` beside ``origins.db``; shared only with ``shared_mirror: true``."""
     return core.origins_path().with_name("runs.db")
 
 
