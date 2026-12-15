@@ -495,3 +495,66 @@ def test_thread_pr_draft_is_boolean(gh):
     by_id = {t["id"]: t for t in m.threads("all")}
     assert by_id["1"]["pr"]["draft"] is False
     assert by_id["2"]["pr"]["draft"] is True
+
+
+def test_origins_and_runs_are_profile_scoped_or_explicitly_shared(tmp_path, monkeypatch):
+    from advanced_github import runs
+
+    monkeypatch.delenv("ADVANCED_GITHUB_DIR", raising=False)
+    root = tmp_path / "root"
+    active = {"home": root / "profiles" / "alpha", "shared": False}
+    monkeypatch.setattr(core, "profile_home", lambda: active["home"])
+    monkeypatch.setattr(core, "root_home", lambda: root)
+    monkeypatch.setattr(core, "settings", lambda: {**core.DEFAULTS, "shared_mirror": active["shared"]})
+    alpha_origins, alpha_runs = core.origins_path(), runs.runs_path()
+    active["home"] = root / "profiles" / "beta"
+    assert core.origins_path() != alpha_origins
+    assert runs.runs_path() != alpha_runs
+    active["shared"] = True
+    assert core.origins_path() == root / "plugin-data" / "advanced-github" / "origins.db"
+    assert runs.runs_path() == core.origins_path().with_name("runs.db")
+
+
+def test_http_fetch_allows_same_origin_redirect_and_refuses_cross_origin_auth_leak():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    observed = []
+    class Handler(BaseHTTPRequestHandler):
+        target = None
+        def do_GET(self):
+            observed.append(self.headers.get("Authorization"))
+            if self.path == "/same":
+                self.send_response(302)
+                self.send_header("Location", "/done")
+                self.end_headers()
+            elif self.path == "/cross":
+                self.send_response(302)
+                self.send_header("Location", self.target)
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    second = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    Handler.target = f"http://127.0.0.1:{second.server_port}/stolen"
+    threads = [Thread(target=s.serve_forever, daemon=True) for s in (server, second)]
+    for thread in threads:
+        thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        observed.clear()
+        assert core.http_fetch("GET", url + "/same", {"Authorization": "Bearer test-token"})[0] == 200
+        assert observed == ["Bearer test-token", "Bearer test-token"]
+        observed.clear()
+        with pytest.raises(core.GitHubError, match="cross-origin"):
+            core.http_fetch("GET", url + "/cross", {"Authorization": "Bearer test-token"})
+        assert observed == ["Bearer test-token"]
+    finally:
+        for s in (server, second):
+            s.shutdown()
+            s.server_close()

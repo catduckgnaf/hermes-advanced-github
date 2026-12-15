@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- **Refuse cross-origin redirects on authenticated GitHub requests.** Same-origin API redirects continue to work; a redirect to another origin is rejected before credentials can be forwarded.
+- **Keep origins and background-run records profile-scoped by default.** `origins.db` and `runs.db` now follow the active profile's `plugin-data/advanced-github` store; `shared_mirror: true` remains the explicit opt-in to share them under the root home. Settings and paths are resolved per call, including from profile-scoped hooks.
+
 ## 0.1.5
 
 - **Automatic cleanup for read inbox items** (issue #16). New opt-in settings `read_cleanup_max_age_days` (default `0`, off) and `read_cleanup_max_items` (default `0`, off) remove already-read threads from the local mirror once they exceed the configured age or retention count (when both are set, exceeding either limit clears the item). Unread threads are never cleared or modified, and cleanup never sends mark-read, mark-done, unsubscribe or other mutations to GitHub.

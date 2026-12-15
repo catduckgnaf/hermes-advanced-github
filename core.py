@@ -272,11 +272,14 @@ def profile_name() -> str:
 # --------------------------------------------------------------------------- where a pull request came from
 
 def origins_path() -> Path:
-    """``origins.db`` under the root home, so every profile sees which session opened a pull request;
-    ``ADVANCED_GITHUB_DIR`` (tests) overrides the folder."""
+    """The active profile's ``origins.db``; ``shared_mirror: true`` opts into the root-home store.
+
+    ``ADVANCED_GITHUB_DIR`` (tests) overrides the folder. Settings and profile home are resolved per call,
+    including from hooks running in another profile's scope.
+    """
     if os.environ.get("ADVANCED_GITHUB_DIR"):
         return Path(os.environ["ADVANCED_GITHUB_DIR"]) / "origins.db"
-    return root_home() / "plugin-data" / PLUGIN / "origins.db"
+    return data_dir(settings()) / "origins.db"
 
 
 def pr_created_by(tool_name: Any, args: Any, result: Any, status: Any = None, error_type: Any = None) -> Optional[tuple]:
@@ -392,14 +395,33 @@ def token(env: Optional[str] = None) -> str:
     return value
 
 
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow GitHub API redirects only when they stay on the request's exact origin."""
+
+    @staticmethod
+    def _origin(url: str) -> tuple[str, str, Optional[int]]:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self._origin(req.full_url) != self._origin(newurl):
+            raise GitHubError("GitHub refused a cross-origin redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_GITHUB_OPENER = urllib.request.build_opener(_SameOriginRedirect())
+
+
 def http_fetch(method: str, url: str, headers: dict, body: Optional[bytes] = None) -> tuple[int, dict, bytes]:
-    """One HTTPS request. Returns (status, lower-cased headers, body); 304 and 4xx/5xx are not exceptions."""
+    """One HTTPS request; refuse redirects that could send GitHub credentials to another origin."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=20) as res:
+        with _GITHUB_OPENER.open(req, timeout=20) as res:
             return res.status, {k.lower(): v for k, v in res.headers.items()}, res.read()
     except urllib.error.HTTPError as exc:
         return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, exc.read() or b""
+    except GitHubError:
+        raise
     except (urllib.error.URLError, OSError) as exc:
         raise GitHubError(f"GitHub unreachable: {exc}")
 
