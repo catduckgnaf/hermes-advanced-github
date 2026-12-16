@@ -59,7 +59,7 @@ PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
 PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
-GH_PR_CREATE_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+(?:[^-\s]\S*\s+)?)*pr\s+create\b")
+GH_PR_CREATE_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+(?:-{1,2}\w[\w-]*(?:=\S+)?\s+(?:[^-\s]\S*\s+)?)*pr\s+create\b")
 ORIGIN_KEEP = 2000     # pull request origins kept; the oldest go first
 DISPATCH_WINDOW = 30   # seconds during which the same review or agent request is refused as a double click
 # The page's categories, in order. A thread can be in several; "all" is everything. "waiting" lists open
