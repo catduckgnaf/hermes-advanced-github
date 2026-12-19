@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - The pattern that spots a `gh pr create` command no longer backtracks exponentially on a `gh` command with many `--flag` tokens (22 flags took about 1.4 s). It matches the same commands.
 - The plugin description now says the token comes from the profile's `GITHUB_TOKEN` and that there are two hooks, instead of the gateway user's `gh` login and one hook.
+- Poster-style catalog cover, declared as `image:` in `plugin.yaml`.
+- The README installs by catalog name first (`hermes plugins install advanced-github`); a new `Catalog validate` workflow runs `hermes plugins validate` on every pull request.
+- `dashboard/manifest.json` carries the release version again (it had stayed at 0.1.5).
 
 ## 0.1.6
 
