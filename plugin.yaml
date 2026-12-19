@@ -10,7 +10,7 @@ description: >
   GitHub's Notifications API (GitHub has no webhook for it) with conditional requests, and one batched GraphQL
   query adds state, CI and review to every pull request. Sort the inbox by Comments, Issues, PRs CI failing
   and PRs CI green; see PRs waiting on a maintainer, open PRs in your repos and reviews asked of you; open,
-  mark read, mark done or unsubscribe. Uses the gateway user's `gh` login. One CLI command, one hook (the poll).
+  mark read, mark done or unsubscribe. Reads the profile's GITHUB_TOKEN. One CLI command and two hooks (the poll, and recording which session opened a pull request).
 requires_hermes: ">=1.0.0"
 provides_tools: []
 hooks:

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The pattern that spots a `gh pr create` command no longer backtracks exponentially on a `gh` command with many `--flag` tokens (22 flags took about 1.4 s). It matches the same commands.
+- The plugin description now says the token comes from the profile's `GITHUB_TOKEN` and that there are two hooks, instead of the gateway user's `gh` login and one hook.
+
 ## 0.1.6
 
 - **Refuse cross-origin redirects on authenticated GitHub requests.** Same-origin API redirects continue to work; a redirect to another origin is rejected before credentials can be forwarded.

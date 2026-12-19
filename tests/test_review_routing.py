@@ -199,6 +199,16 @@ def test_only_a_real_creation_is_recorded(tmp_path, call):
     assert book.lookup("catduck/app", 7) is None
 
 
+def test_gh_pr_create_pattern_does_not_backtrack_on_many_flags():
+    import time
+    flags = " ".join(f"--flag{i}" for i in range(24))
+    started = time.monotonic()
+    assert not core.GH_PR_CREATE_RE.search(f"gh {flags} pr list")
+    assert time.monotonic() - started < 0.5
+    assert core.GH_PR_CREATE_RE.search(f"gh {flags} pr create")
+    assert core.GH_PR_CREATE_RE.search("FOO=1 gh -R a/b --repo=a/b pr create --draft")
+
+
 def test_record_origin_rejects_unsafe_ids_and_never_raises(tmp_path):
     book = core.Origins(tmp_path / "o.db")
     assert not service.record_origin(**gh_create(), session_id="../../x", profile="coding", origins=book)
