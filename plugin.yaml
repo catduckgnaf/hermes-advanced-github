@@ -4,6 +4,7 @@ kind: standalone
 version: 0.1.6
 author: catduck
 homepage: https://github.com/catduckgnaf/hermes-advanced-github
+image: https://raw.githubusercontent.com/catduckgnaf/hermes-advanced-github/main/assets/catalog-banner.png
 description: >
   Your GitHub notification inbox and open pull requests as their own page in Hermes Desktop. The gateway polls
   GitHub's Notifications API (GitHub has no webhook for it) with conditional requests, and one batched GraphQL
