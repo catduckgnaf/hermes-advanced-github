@@ -46,8 +46,10 @@ Needs Hermes Agent and Hermes Desktop 1.0 or newer.
 1. **Agent half**, on the machine that runs the gateway:
 
    ```bash
-   hermes plugins install catduckgnaf/hermes-advanced-github --enable
+   hermes plugins install advanced-github --enable
    ```
+
+   That installs the commit reviewed for the [Hermes plugin catalog](https://github.com/NousResearch/hermes-agent/tree/main/plugin-catalog), which can be older than this repository. To follow this repository instead, install from Git: `hermes plugins install catduckgnaf/hermes-advanced-github --enable`.
 
    A gateway serving several profiles loads each profile's dashboard plugins from that profile's `plugins.enabled`, so enable it in every profile you point Desktop at too: `hermes -p <profile> plugins enable advanced-github`, after linking or installing it there. Each profile keeps its own mirror; set `shared_mirror: true` in the profiles that should share one.
 
