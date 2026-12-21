@@ -85,3 +85,22 @@ def test_gitea_source_is_off_when_urls_are_not_configured(tmp_path, monkeypatch)
         assert mirror.status()["error"] is None
     finally:
         mirror.close()
+
+
+def test_missing_gitea_token_clears_stale_source_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "env_token", lambda: "github-token")
+    monkeypatch.setattr(adapter, "secret", lambda: "gitea-token")
+    monkeypatch.setattr(adapter, "poll", lambda *args: [{"id": "gitea:n:8", "repo": "team/app",
+        "type": "Issue", "title": "Old item", "reason": "mention", "unread": 1,
+        "updated_at": 1800000000.0, "last_read_at": None, "url": "https://git.example.test/team/app/issues/8",
+        "api_url": "", "comment_url": "", "private": 1, "source": "Gitea"}])
+    conf = dict(core.DEFAULTS, gitea_api_url="http://internal/api/v1", gitea_web_url="https://git.example.test")
+    mirror = core.Mirror(tmp_path, fetch=fake_github(), conf=conf)
+    try:
+        mirror.poll(force=True)
+        assert mirror.db.execute("SELECT COUNT(*) FROM thread WHERE source='Gitea'").fetchone()[0] == 1
+        mirror.gitea_token = ""
+        mirror.poll(force=True)
+        assert mirror.db.execute("SELECT COUNT(*) FROM thread WHERE source='Gitea'").fetchone()[0] == 0
+    finally:
+        mirror.close()

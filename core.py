@@ -620,7 +620,7 @@ class Mirror:
                 self._poll_prs(now)
             api_url = str(self.conf.get("gitea_api_url") or "").strip()
             web_url = str(self.conf.get("gitea_web_url") or "").strip()
-            if api_url and web_url:
+            if api_url and web_url and self.gitea_token:
                 try:
                     rows = gitea.poll(api_url, web_url, self.gitea_token)
                     self._replace_source("Gitea", rows)
