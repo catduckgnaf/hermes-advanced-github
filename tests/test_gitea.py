@@ -144,3 +144,12 @@ def test_gitea_notification_links_survive_a_url_prefix_deployment():
     rows = adapter.poll("http://internal/gitea/api/v1", "https://git.example.test/gitea", "secret",
         lambda url, token: [note] if "/notifications?" in url else {"workflow_runs": []})
     assert rows[0]["url"] == "https://git.example.test/gitea/team/app/issues/12"
+
+
+def test_gitea_action_run_links_survive_a_url_prefix_deployment():
+    run = {"id": 99, "display_title": "CI", "status": "completed", "conclusion": "success",
+        "updated_at": "2026-12-21T12:01:00Z", "html_url": "http://internal/gitea/team/app/actions/runs/99",
+        "repository": {"full_name": "team/app", "private": True}}
+    rows = adapter.poll("http://internal/gitea/api/v1", "https://git.example.test/gitea", "secret",
+        lambda url, token: [] if "/notifications?" in url else {"workflow_runs": [run]})
+    assert rows[0]["url"] == "https://git.example.test/gitea/team/app/actions/runs/99"

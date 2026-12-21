@@ -82,6 +82,9 @@ def _web_url(value: Any, web_base: str) -> str:
     path = parsed.path if parsed.scheme else raw
     if not path.startswith("/") or "\\" in path:
         return web_base
+    base_path = urllib.parse.urlsplit(web_base).path.rstrip("/")
+    if base_path and (path == base_path or path.startswith(base_path + "/")):
+        path = path[len(base_path):]
     return web_base.rstrip("/") + path
 
 
