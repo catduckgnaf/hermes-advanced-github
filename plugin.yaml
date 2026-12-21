@@ -35,7 +35,7 @@ config_schema:
   gitea_api_url:
     type: string
     label: Gitea API URL
-    description: Optional API base URL, ending in /api/v1. Leave empty to disable the Gitea source.
+    description: Optional HTTPS API base URL, ending in /api/v1. Leave empty to disable the Gitea source.
     default: ""
   gitea_web_url:
     type: string

@@ -59,8 +59,8 @@ def fetch(url: str, token: str) -> Any:
 def mark_read(api_base: str, notification_id: str, token: str) -> None:
     base = api_base.strip().rstrip("/")
     parsed = urllib.parse.urlsplit(base)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise GiteaError("Configure a valid Gitea API URL.")
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise GiteaError("Configure a valid HTTPS Gitea API URL.")
     if not notification_id.isdigit():
         raise GiteaError("Not a Gitea notification id.")
     request("PATCH", f"{base}/notifications/threads/{notification_id}", token)
@@ -139,8 +139,8 @@ def poll(api_base: str, web_base: str, token: str, fetch_json: Callable[[str, st
         web = urllib.parse.urlsplit(web_base)
     except ValueError as exc:
         raise GiteaError("Configure valid Gitea API and web URLs.") from exc
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment:
-        raise GiteaError("Configure a valid Gitea API URL.")
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise GiteaError("Configure a valid HTTPS Gitea API URL.")
     if web.scheme != "https" or not web.netloc or web.query or web.fragment:
         raise GiteaError("Configure a valid HTTPS Gitea web URL.")
     if not token:
