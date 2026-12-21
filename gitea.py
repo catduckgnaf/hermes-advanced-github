@@ -132,6 +132,7 @@ def poll(api_base: str, web_base: str, token: str, fetch_json: Callable[[str, st
     web_base = web_base.strip().rstrip("/")
     try:
         parsed = urllib.parse.urlsplit(api_base)
+        parsed.port  # Force validation; urlsplit defers invalid-port errors until accessed.
         web = urllib.parse.urlsplit(web_base)
     except ValueError as exc:
         raise GiteaError("Configure valid Gitea API and web URLs.") from exc

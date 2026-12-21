@@ -82,6 +82,13 @@ def test_malformed_gitea_url_is_reported_as_source_error():
         adapter.poll("http://[", "https://git.example.test", "secret")
 
 
+def test_malformed_gitea_api_port_is_reported_as_source_error():
+    import pytest
+
+    with pytest.raises(adapter.GiteaError, match="valid Gitea API and web URLs"):
+        adapter.poll("http://internal:abc/api/v1", "https://git.example.test", "secret")
+
+
 def test_gitea_source_is_off_when_urls_are_not_configured(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "env_token", lambda: "github-token")
     monkeypatch.setattr(adapter, "secret", lambda: (_ for _ in ()).throw(AssertionError("secret read when disabled")))
