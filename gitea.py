@@ -85,12 +85,12 @@ def _web_url(value: Any, web_base: str) -> str:
     return web_base.rstrip("/") + path
 
 
-def _notification(item: dict, web_base: str) -> dict:
+def _notification(item: dict, web_base: str, api_base: str = "") -> dict:
     repo = item.get("repository") or {}
     subject = item.get("subject") or {}
     api_url = str(subject.get("url") or "")
     path = urllib.parse.urlsplit(api_url).path
-    prefix = "/api/v1/repos/"
+    prefix = urllib.parse.urlsplit(api_base).path.rstrip("/") + "/repos/" if api_base else "/api/v1/repos/"
     url = _web_url(repo.get("html_url"), web_base)
     if path.startswith(prefix):
         parts = path[len(prefix):].split("/")
@@ -152,6 +152,6 @@ def poll(api_base: str, web_base: str, token: str, fetch_json: Callable[[str, st
         raise GiteaError("Gitea returned an unexpected notification item.")
     if any(not isinstance(item, dict) for item in runs["workflow_runs"]):
         raise GiteaError("Gitea returned an unexpected Actions run item.")
-    rows = [_notification(n, web_base) for n in notes]
+    rows = [_notification(n, web_base, api_base) for n in notes]
     rows.extend(r for item in runs["workflow_runs"] if (r := _run(item, web_base)))
     return rows
