@@ -144,7 +144,14 @@ def poll(api_base: str, web_base: str, token: str, fetch_json: Callable[[str, st
         raise GiteaError("Set GITEA_TOKEN for this profile to enable Gitea.")
     notes = fetch_json(f"{api_base}/notifications?all=true&limit=100", token)
     runs = fetch_json(f"{api_base}/user/actions/runs?limit=100", token)
-    rows = [_notification(n, web_base) for n in notes if isinstance(n, dict)] if isinstance(notes, list) else []
-    workflow_runs = runs.get("workflow_runs", []) if isinstance(runs, dict) else []
-    rows.extend(r for item in workflow_runs if isinstance(item, dict) if (r := _run(item, web_base)))
+    if not isinstance(notes, list):
+        raise GiteaError("Gitea returned an unexpected notifications response.")
+    if not isinstance(runs, dict) or not isinstance(runs.get("workflow_runs"), list):
+        raise GiteaError("Gitea returned an unexpected Actions runs response.")
+    if any(not isinstance(item, dict) for item in notes):
+        raise GiteaError("Gitea returned an unexpected notification item.")
+    if any(not isinstance(item, dict) for item in runs["workflow_runs"]):
+        raise GiteaError("Gitea returned an unexpected Actions run item.")
+    rows = [_notification(n, web_base) for n in notes]
+    rows.extend(r for item in runs["workflow_runs"] if (r := _run(item, web_base)))
     return rows

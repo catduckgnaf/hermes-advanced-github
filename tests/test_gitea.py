@@ -75,6 +75,23 @@ def test_optional_gitea_threads_share_categories_without_replacing_github(tmp_pa
         mirror.close()
 
 
+def test_gitea_rejects_unexpected_response_shapes():
+    import pytest
+
+    cases = [
+        ({"error": "not a list"}, {"workflow_runs": []}, "notifications response"),
+        ([], {"error": "not workflow runs"}, "Actions runs response"),
+        ([None], {"workflow_runs": []}, "notification item"),
+        ([], {"workflow_runs": [None]}, "Actions run item"),
+    ]
+    for notes, runs, message in cases:
+        def fetch_json(url, token):
+            return notes if "/notifications?" in url else runs
+
+        with pytest.raises(adapter.GiteaError, match=message):
+            adapter.poll("http://internal/api/v1", "https://git.example.test", "secret", fetch_json)
+
+
 def test_malformed_gitea_url_is_reported_as_source_error():
     import pytest
 
