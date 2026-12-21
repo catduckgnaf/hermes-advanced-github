@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Optional, profile-scoped source for a self-hosted Gitea. When configured, the inbox includes Gitea notification threads and completed Actions runs in the same categories, with source badges and links to the Gitea web UI. GitHub remains the only configured source by default; notification threads can be marked read on Gitea, while Actions runs are read in this inbox only.
+
 ## 0.1.7
 
 - The pattern that spots a `gh pr create` command no longer backtracks exponentially on a `gh` command with many `--flag` tokens (22 flags took about 1.4 s). It matches the same commands.
