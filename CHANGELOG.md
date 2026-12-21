@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8
 
 - Optional, profile-scoped source for a self-hosted Gitea. When configured, the inbox includes Gitea notification threads and completed Actions runs in the same categories, with source badges and links to the Gitea web UI. GitHub remains the only configured source by default; notification threads can be marked read on Gitea, while Actions runs are read in this inbox only.
 
