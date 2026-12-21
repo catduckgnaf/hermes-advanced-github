@@ -130,8 +130,11 @@ def poll(api_base: str, web_base: str, token: str, fetch_json: Callable[[str, st
     """Fetch one bounded inbox page and recent completed runs, returning normalized source rows."""
     api_base = api_base.strip().rstrip("/")
     web_base = web_base.strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(api_base)
-    web = urllib.parse.urlsplit(web_base)
+    try:
+        parsed = urllib.parse.urlsplit(api_base)
+        web = urllib.parse.urlsplit(web_base)
+    except ValueError as exc:
+        raise GiteaError("Configure valid Gitea API and web URLs.") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment:
         raise GiteaError("Configure a valid Gitea API URL.")
     if web.scheme != "https" or not web.netloc or web.query or web.fragment:
