@@ -135,3 +135,12 @@ def test_missing_gitea_token_clears_stale_source_rows(tmp_path, monkeypatch):
         assert mirror.db.execute("SELECT COUNT(*) FROM thread WHERE source='Gitea'").fetchone()[0] == 0
     finally:
         mirror.close()
+
+
+def test_gitea_notification_links_survive_a_url_prefix_deployment():
+    note = {"id": 9, "unread": True, "reason": "mention", "updated_at": "2026-12-21T12:00:00Z",
+        "repository": {"full_name": "team/app", "html_url": "http://internal/gitea/team/app"},
+        "subject": {"type": "Issue", "title": "Bug", "url": "http://internal/gitea/api/v1/repos/team/app/issues/12"}}
+    rows = adapter.poll("http://internal/gitea/api/v1", "https://git.example.test/gitea", "secret",
+        lambda url, token: [note] if "/notifications?" in url else {"workflow_runs": []})
+    assert rows[0]["url"] == "https://git.example.test/gitea/team/app/issues/12"
