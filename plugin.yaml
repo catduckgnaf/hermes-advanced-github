@@ -27,6 +27,21 @@ config_schema:
     env: GITHUB_TOKEN
     label: GitHub token
     description: Classic token with the notifications and repo scopes. Stored in this profile's .env as GITHUB_TOKEN; fine-grained tokens cannot read notifications.
+  gitea_token:
+    type: secret
+    env: GITEA_TOKEN
+    label: Gitea token
+    description: Optional profile token used to read Gitea notifications and mark them read. The source is disabled unless its API and web URLs are configured.
+  gitea_api_url:
+    type: string
+    label: Gitea API URL
+    description: Optional API base URL, ending in /api/v1. Leave empty to disable the Gitea source.
+    default: ""
+  gitea_web_url:
+    type: string
+    label: Gitea web URL
+    description: HTTPS root URL used for links, not the API URL. Leave empty to disable the Gitea source.
+    default: ""
   poll_seconds:
     type: integer
     label: Poll interval (seconds)

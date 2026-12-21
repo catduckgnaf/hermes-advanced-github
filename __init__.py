@@ -63,7 +63,8 @@ def _cli(args: Any) -> None:
             return
         rows = m.threads("all" if args.all else "unread")
     for t in rows:
-        print(f"{'*' if t['unread'] else ' '} {t['repo']:<40} {t['type']:<12} {t['reason']:<16} {t['title']}")
+        source = f"[{t['source']}] " if t.get("source") != "GitHub" else ""
+        print(f"{source}{'*' if t['unread'] else ' '} {t['repo']:<40} {t['type']:<12} {t['reason']:<16} {t['title']}")
     if not rows:
         print("Nothing unread." if not args.all else "No notifications.")
 

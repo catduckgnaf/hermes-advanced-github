@@ -100,7 +100,8 @@ LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notificatio
           "review_profile": "Profile that runs reviews", "fallback_profile": "Profile for pull requests Hermes did not open",
           "merge_method": "Merge method", "auto_repos": "Automation: repositories and steps",
           "auto_paused": "Automation: paused", "auto_work_rounds": "Automation: most rounds of work per pull request",
-          "auto_review_released": "Automation: repositories whose scheduled review is switched off"}
+          "auto_review_released": "Automation: repositories whose scheduled review is switched off",
+          "gitea_api_url": "Gitea API URL", "gitea_web_url": "Gitea web URL"}
 
 
 # --------------------------------------------------------------------------- review and agent work

@@ -19,7 +19,7 @@ const CATEGORIES = [
   { id: 'all', label: 'All' }, { id: 'comments', label: 'Comments' }, { id: 'issues', label: 'Issues' },
   { id: 'red', label: 'PRs CI failing' }, { id: 'green', label: 'PRs CI green' }, { id: 'waiting', label: 'PRs waiting' }
 ]
-const TYPE = { PullRequest: 'PR', Issue: 'Issue', CheckSuite: 'CI', Release: 'Release', Discussion: 'Discussion',
+const TYPE = { PullRequest: 'PR', Issue: 'Issue', CheckSuite: 'CI', Release: 'Release', Discussion: 'Discussion', WorkflowRun: 'Actions',
   Commit: 'Commit', RepositoryVulnerabilityAlert: 'Security', RepositoryDependabotAlertsThread: 'Dependabot' }
 const REASON = { review_requested: 'review requested', mention: 'mentioned', team_mention: 'team mentioned',
   assign: 'assigned', author: 'you opened it', comment: 'you commented', ci_activity: 'CI', state_change: 'state change',
@@ -108,6 +108,7 @@ function Thread({ ctx, t, act, busy, review, runs }) {
         jsx('h3', { className: 'agh-row-title', children: t.title || t.repo }),
         jsxs('div', { className: 'agh-meta', children: [
           jsx(Badge, { variant: 'muted', size: 'xs', children: TYPE[t.type] || t.type || 'Thread' }),
+          t.source && t.source !== 'GitHub' && jsx(Badge, { variant: 'muted', size: 'xs', children: t.source }),
           jsx(PrBadges, { pr: t.pr }),
           jsx('span', { children: [t.repo, REASON[t.reason] || t.reason.replace(/_/g, ' '), t.comment_url ? 'new comment' : '',
             ago(t.updated_at)].filter(Boolean).join(' · ') })
@@ -116,9 +117,9 @@ function Thread({ ctx, t, act, busy, review, runs }) {
     jsxs('div', { className: 'agh-actions', children: [
       jsx(Button, { size: 'sm', variant: 'outline', onClick: go, children: 'Open' }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
-      jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Remove it from your GitHub inbox',
+      t.source === 'GitHub' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Remove it from your GitHub inbox',
         onClick: () => send('done'), children: 'Done' }),
-      jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
+      t.source === 'GitHub' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
         onClick: () => send('mute'), children: 'Unsubscribe' })
     ] }),
     t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review, runs: runs?.[`${t.pr.repo}#${t.pr.number}`],
@@ -559,7 +560,7 @@ function Inbox({ ctx, data, category, setCategory, view }) {
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   const act = useMutation({ mutationFn: body => ctx.rest('/act', { method: 'POST', body }), onSuccess: done,
-    onError: err => host.notifyError(err, 'GitHub did not take that') })
+    onError: err => host.notifyError(err, 'Could not update that inbox item.') })
   const readAll = useMutation({ mutationFn: () => ctx.rest('/read-all', { method: 'POST', body: {} }), onSuccess: done,
     onError: err => host.notifyError(err, 'GitHub did not take that') })
   const per = data?.category_unread || {}

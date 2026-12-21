@@ -25,6 +25,8 @@ from email.utils import formatdate
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from . import gitea
+
 PLUGIN = "advanced-github"
 API = "https://api.github.com"
 MIN_POLL = 60          # GitHub's usual X-Poll-Interval; never poll faster
@@ -32,7 +34,7 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
@@ -46,7 +48,9 @@ DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ign
             "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
             "merge_method": "squash",
             # Optional per repository automation, all off until a repository is listed (see ``auto_config``).
-            "auto_repos": "", "auto_paused": "", "auto_work_rounds": 3, "auto_review_released": ""}
+            "auto_repos": "", "auto_paused": "", "auto_work_rounds": 3, "auto_review_released": "",
+            # Optional external source; disabled unless both URLs are configured and this profile has GITEA_TOKEN.
+            "gitea_api_url": "", "gitea_web_url": ""}
 AUTO_STEPS = ("review", "own-review", "work", "merge")
 AUTO_STALE = 600       # seconds before an interrupted claim may be taken again (nothing is sent before a claim settles)
 AUTO_RETRY = 300       # seconds before a failed action is tried again
@@ -73,7 +77,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS thread(
   id TEXT PRIMARY KEY, repo TEXT NOT NULL, type TEXT, title TEXT, reason TEXT, unread INTEGER NOT NULL,
   updated_at REAL, last_read_at REAL, url TEXT, api_url TEXT, comment_url TEXT,
-  private INTEGER NOT NULL DEFAULT 0);
+  private INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'GitHub');
 CREATE TABLE IF NOT EXISTS pr(
   key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, url TEXT, author TEXT,
   state TEXT, draft INTEGER NOT NULL DEFAULT 0, ci TEXT, review TEXT, updated_at REAL,
@@ -461,7 +465,7 @@ def thread_row(n: dict) -> dict:
             "api_url": subject.get("url") or "",
             # The latest activity is a comment when it points somewhere other than the subject itself.
             "comment_url": latest if latest and latest != subject.get("url") else "",
-            "private": 1 if repo.get("private") else 0}
+            "private": 1 if repo.get("private") else 0, "source": "GitHub"}
 
 
 def pr_row(node: dict) -> Optional[dict]:
@@ -488,6 +492,11 @@ def categories(t: dict, prs: dict) -> list[str]:
             out.append("green")
         elif ci == "failure":
             out.append("red")
+    if t.get("source") == "Gitea" and t["type"] == "WorkflowRun":
+        if t.get("reason") == "success":
+            out.append("green")
+        elif t.get("reason") in ("failure", "timed_out", "action_required"):
+            out.append("red")
     if t.get("comment_url") or t["reason"] in ("comment", "mention", "team_mention"):
         out.append("comments")
     return out
@@ -510,6 +519,7 @@ class Mirror:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fetch, self.clock = fetch, clock
         self.env_token = env_token()  # read here, in the profile's scope, not in a worker thread
+        self.gitea_token = gitea.secret() if self.conf.get("gitea_api_url") and self.conf.get("gitea_web_url") else ""
         self.db = sqlite3.connect(str(self.path), timeout=15, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -546,7 +556,7 @@ class Mirror:
 
     def status(self) -> dict:
         return {"last_poll": self._f("last_poll") or None, "last_ok": self._f("last_ok") or None,
-                "error": self.meta("error") or None, "login": self.meta("login") or None,
+                "error": self.meta("error") or self.meta("gitea_error") or None, "login": self.meta("login") or None,
                 "interval": int(self._f("interval") or MIN_POLL), "prs_at": self._f("prs_at") or None}
 
     # ------------------------------------------------------------------ requests
@@ -608,6 +618,18 @@ class Mirror:
             self.cleanup_read_threads(now)
             if inbox == "changed" or force or now - self._f("prs_at") >= PR_EVERY:
                 self._poll_prs(now)
+            api_url = str(self.conf.get("gitea_api_url") or "").strip()
+            web_url = str(self.conf.get("gitea_web_url") or "").strip()
+            if api_url and web_url:
+                try:
+                    rows = gitea.poll(api_url, web_url, self.gitea_token)
+                    self._replace_source("Gitea", rows)
+                    self.set_meta(gitea_error="")
+                except gitea.GiteaError as exc:
+                    self.set_meta(gitea_error=str(exc))
+            else:
+                self._replace_source("Gitea", [])
+                self.set_meta(gitea_error="")
         except GitHubError as exc:
             self.set_meta(error=str(exc))
             raise
@@ -640,7 +662,7 @@ class Mirror:
             if len(batch) < PAGE or 'rel="next"' not in (rh.get("link") or ""):
                 break
             page += 1
-        self._replace("thread", rows[:cap])
+        self._replace_source("GitHub", rows[:cap])
         self.set_meta(modified=modified, last_full=self._f("last_full") if conditional else now)
         return "changed"
 
@@ -692,6 +714,24 @@ class Mirror:
             for r in rows:
                 self.db.execute(f"INSERT OR REPLACE INTO {table}({', '.join(r)}) VALUES({', '.join('?' * len(r))})",
                                 tuple(r.values()))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def _replace_source(self, source: str, rows: list[dict]) -> None:
+        """Atomically replace just one provider's rows without touching the other inbox."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            previous = {r["id"]: dict(r) for r in self.db.execute("SELECT id, type, unread, updated_at, last_read_at FROM thread WHERE source=?", (source,))}
+            self.db.execute("DELETE FROM thread WHERE source=?", (source,))
+            for row in rows:
+                old = previous.get(row.get("id"))
+                if old and row.get("type") == "WorkflowRun" and old.get("unread") == 0 and old.get("updated_at") == row.get("updated_at"):
+                    row = {**row, "unread": 0, "last_read_at": old.get("last_read_at")}
+                cols = ", ".join(row)
+                marks = ", ".join("?" for _ in row)
+                self.db.execute(f"INSERT OR REPLACE INTO thread({cols}) VALUES({marks})", tuple(row.values()))
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
@@ -869,6 +909,26 @@ class Mirror:
 
     def act(self, thread: str, action: str) -> dict:
         """``read`` (mark read), ``done`` (out of the inbox) or ``mute`` (unsubscribe, then done)."""
+        gitea_id = re.fullmatch(r"gitea:(n|r):(\d{1,20})", str(thread))
+        if gitea_id:
+            row = self.db.execute("SELECT repo, source FROM thread WHERE id=?", (str(thread),)).fetchone()
+            if not row or row["source"] != "Gitea":
+                return {"ok": False, "message": "That Gitea item is no longer in the inbox."}
+            if is_ignored_repo(self.conf, row["repo"]):
+                return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
+            if action != "read":
+                return {"ok": False, "message": "Only Mark read is available for Gitea items."}
+            if gitea_id.group(1) == "n":
+                try:
+                    gitea.mark_read(str(self.conf.get("gitea_api_url") or ""), gitea_id.group(2), self.gitea_token)
+                except gitea.GiteaError as exc:
+                    raise GitHubError(str(exc)) from exc
+                message = "Marked read on Gitea."
+            else:
+                message = "Marked read in this inbox."
+            now = self.clock()
+            self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (now, str(thread)))
+            return {"ok": True, "message": message}
         if not THREAD_RE.match(str(thread)):
             return {"ok": False, "message": "Not a GitHub thread id."}
         row = self.db.execute("SELECT repo FROM thread WHERE id=?", (str(thread),)).fetchone()
@@ -919,7 +979,7 @@ class Mirror:
                 failed.append(f"{target}: {exc}")
                 continue
             completed += 1
-            n += self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE repo=? AND unread=1", (now, target)).rowcount
+            n += self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE repo=? AND source='GitHub' AND unread=1", (now, target)).rowcount
         if completed:
             self.cleanup_read_threads(now)
         if failed:
