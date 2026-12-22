@@ -93,7 +93,7 @@ PR_FIELDS = """fragment P on PullRequest { number title url state isDraft review
   author { login } repository { nameWithOwner }
   comments(last: 1) { nodes { body createdAt author { login } url } }
   reviews(last: 1) { nodes { body submittedAt author { login } url } }
-  reviewThreads(last: 100) { nodes { comments(last: 1) { nodes { body path createdAt author { login } url } } } }
+  reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { comments(last: 1) { nodes { body path createdAt author { login } url } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
@@ -507,6 +507,21 @@ def pr_row(node: dict) -> Optional[dict]:
             "comments": json.dumps(comments[:5], ensure_ascii=False)}
 
 
+def complete_review_threads(node: dict, fetch_page) -> dict:
+    """Append all review-thread pages so a recent reply on an old thread can win preview selection."""
+    connection = node.get("reviewThreads") or {}
+    threads = list(connection.get("nodes") or [])
+    page_info = connection.get("pageInfo") or {}
+    cursor = page_info.get("endCursor")
+    while page_info.get("hasNextPage") and cursor:
+        connection = fetch_page(cursor) or {}
+        threads.extend(connection.get("nodes") or [])
+        page_info = connection.get("pageInfo") or {}
+        cursor = page_info.get("endCursor")
+    node["reviewThreads"] = {"nodes": threads}
+    return node
+
+
 def comment_key_of(api_url: str) -> str:
     m = PR_API_RE.fullmatch(api_url or "") or ISSUE_API_RE.fullmatch(api_url or "")
     return f"{m.group(1)}/{m.group(2)}#{m.group(3)}" if m else ""
@@ -732,11 +747,51 @@ class Mirror:
             if m and (m.group(1), m.group(2), int(m.group(3))) not in wanted:
                 wanted.append((m.group(1), m.group(2), int(m.group(3))))
         found: dict[str, dict] = {}
+        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments FROM pr")}
+        completed: dict[str, dict] = {}
         login = self.meta("login")
         open_prs = "is:pr is:open archived:false"
         searches = {"mine": f"{open_prs} author:@me", "review": f"{open_prs} review-requested:@me"}
         if login:  # pull requests other people opened in the owner's own repositories
             searches["owned"] = f"{open_prs} user:{login} -author:@me"
+
+        def prepare_pr(node: Optional[dict]) -> Optional[dict]:
+            if not isinstance(node, dict):
+                return None
+            key = f"{((node.get('repository') or {}).get('nameWithOwner') or '')}#{node.get('number')}"
+            if key in completed:
+                return completed[key]
+            old = previous_prs.get(key)
+            current_updated = _ts(node.get("updatedAt"))
+            if old and old.get("updated_at") == current_updated:
+                row = pr_row(node)
+                if row:
+                    row["comments"] = old.get("comments") or "[]"
+                    completed[key] = row
+                return row
+            initial = node.get("reviewThreads") or {}
+            page_info = initial.get("pageInfo") or {}
+            if page_info.get("hasNextPage") and page_info.get("endCursor"):
+                repo = (node.get("repository") or {}).get("nameWithOwner") or ""
+                owner, name = repo.split("/", 1)
+                number = int(node["number"])
+
+                def fetch_page(cursor: str) -> dict:
+                    query = """query($o: String!, $n: String!, $p: Int!, $after: String!) {
+                      repository(owner: $o, name: $n) { pullRequest(number: $p) {
+                        reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+                          nodes { comments(last: 1) { nodes { body path createdAt author { login } url } } } }
+                      } }
+                    }"""
+                    data = self._graphql(query, {"o": owner, "n": name, "p": number, "after": cursor})
+                    return (((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {})
+
+                complete_review_threads(node, fetch_page)
+            row = pr_row(node)
+            if row:
+                completed[key] = row
+            return row
+
         chunks = [wanted[i:i + PR_BATCH] for i in range(0, len(wanted), PR_BATCH)] or [[]]
         for n, chunk in enumerate(chunks):
             decl, parts, variables = [], [], {}
@@ -752,13 +807,13 @@ class Mirror:
             query = f"query{'(' + ', '.join(decl) + ')' if decl else ''} {{ {' '.join(parts)} }}\n{PR_FIELDS}"
             data = self._graphql(query, variables)
             for i in range(len(chunk)):
-                row = pr_row(((data.get(f"t{i}") or {}).get("pullRequest")))
+                row = prepare_pr(((data.get(f"t{i}") or {}).get("pullRequest")))
                 if row:
                     row["in_inbox"] = 1
                     found[row["key"]] = {**found.get(row["key"], {}), **row}
             for label, flag in (("mine", "mine"), ("review", "review_requested"), ("owned", "in_my_repos")):
                 for node in ((data.get(label) or {}).get("nodes") or []):
-                    row = pr_row(node)
+                    row = prepare_pr(node)
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
         issue_rows = []

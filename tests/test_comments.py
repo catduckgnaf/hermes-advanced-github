@@ -24,6 +24,31 @@ def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
     assert comments[0]["author"] == "reviewer-c"
 
 
+def test_pr_preview_paginates_past_100_threads_for_recent_reply():
+    node = pr_node("sample/app", 7, "Invented request")
+    node["comments"] = {"nodes": []}
+    node["reviews"] = {"nodes": []}
+    node["reviewThreads"] = {
+        "nodes": [{"comments": {"nodes": [{"body": f"Older note {i}", "path": "src/old.py",
+            "createdAt": "2026-12-19T10:00:00Z", "author": {"login": "reviewer-a"},
+            "url": "https://github.com/sample/app/pull/7#discussion_r1"}]}} for i in range(100)],
+        "pageInfo": {"hasNextPage": True, "endCursor": "thread-cursor-100"},
+    }
+    cursors = []
+
+    def fetch_page(cursor):
+        cursors.append(cursor)
+        return {"nodes": [{"comments": {"nodes": [{"body": "Recent reply on older thread", "path": "src/old.py",
+            "createdAt": "2026-12-21T12:00:00Z", "author": {"login": "reviewer-b"},
+            "url": "https://github.com/sample/app/pull/7#discussion_r2"}]}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": None}}
+
+    complete = core.complete_review_threads(node, fetch_page)
+    comments = json.loads(core.pr_row(complete)["comments"])
+    assert cursors == ["thread-cursor-100"]
+    assert comments[0]["body"] == "Recent reply on older thread"
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))
