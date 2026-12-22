@@ -13,6 +13,7 @@ opts a profile into one mirror under the root home instead. Stdlib only; the tok
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS pr(
   mine INTEGER NOT NULL DEFAULT 0, review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0,
   in_my_repos INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 """
 
 PR_FIELDS = """fragment P on PullRequest { number title url state isDraft reviewDecision updatedAt
@@ -509,6 +511,12 @@ def pr_key_of(api_url: str) -> str:
 
 # --------------------------------------------------------------------------- the mirror
 
+def credential_mark(*parts: str) -> str:
+    """A short one-way mark of a service and its token, kept beside a cached login so a changed token is
+    noticed and the account is looked up again. It cannot be turned back into the token."""
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
+
+
 class Mirror:
     """The local copy of the inbox and pull requests, plus the calls that change them on GitHub."""
 
@@ -554,8 +562,18 @@ class Mirror:
         except ValueError:
             return 0.0
 
+    def sources(self) -> list[dict]:
+        """Each service this inbox reads, with its host and the account its token belongs to."""
+        out = [{"service": "GitHub", "host": "github.com", "account": self.meta("login") or None}]
+        web = str(self.conf.get("gitea_web_url") or "").strip()
+        if web and str(self.conf.get("gitea_api_url") or "").strip() and self.gitea_token:
+            out.append({"service": "Gitea", "host": urllib.parse.urlsplit(web).netloc or web,
+                        "account": self.meta("gitea_login") or None})
+        return out
+
     def status(self) -> dict:
         return {"last_poll": self._f("last_poll") or None, "last_ok": self._f("last_ok") or None,
+                "sources": self.sources(),
                 "error": self.meta("error") or self.meta("gitea_error") or None, "login": self.meta("login") or None,
                 "interval": int(self._f("interval") or MIN_POLL), "prs_at": self._f("prs_at") or None}
 
@@ -621,15 +639,25 @@ class Mirror:
             api_url = str(self.conf.get("gitea_api_url") or "").strip()
             web_url = str(self.conf.get("gitea_web_url") or "").strip()
             if api_url and web_url and self.gitea_token:
+                mark = credential_mark(api_url, self.gitea_token)
+                if self.meta("gitea_login_for") != mark:
+                    # First poll, or the URL or token changed. Forget the cached account before anything can
+                    # fail, so a poll that errors never leaves the previous token's account on the page.
+                    self.set_meta(gitea_login="", gitea_login_for="")
                 try:
                     rows = gitea.poll(api_url, web_url, self.gitea_token)
                     self._replace_source("Gitea", rows)
                     self.set_meta(gitea_error="")
+                    if self.meta("gitea_login_for") != mark:
+                        try:  # shown on the page only; a failure here never fails the poll
+                            self.set_meta(gitea_login=gitea.login(api_url, self.gitea_token), gitea_login_for=mark)
+                        except gitea.GiteaError:
+                            pass
                 except gitea.GiteaError as exc:
                     self.set_meta(gitea_error=str(exc))
             else:
                 self._replace_source("Gitea", [])
-                self.set_meta(gitea_error="")
+                self.set_meta(gitea_error="", gitea_login="", gitea_login_for="")
         except GitHubError as exc:
             self.set_meta(error=str(exc))
             raise
@@ -637,9 +665,10 @@ class Mirror:
         return "changed" if self._signature() != before else "unchanged"
 
     def _poll_inbox(self, now: float, force: bool) -> str:
-        if not self.meta("login"):
+        mark = credential_mark("github", self.env_token or "")
+        if not self.meta("login") or self.meta("login_for") != mark:  # first poll, or the token changed
             _, _, me = self._call("GET", "/user")
-            self.set_meta(login=(me or {}).get("login") or "")
+            self.set_meta(login=(me or {}).get("login") or "", login_for=mark)
         headers = {}
         conditional = bool(not force and self.meta("modified") and now - self._f("last_full") < FULL_EVERY)
         if conditional:
@@ -725,6 +754,14 @@ class Mirror:
         try:
             previous = {r["id"]: dict(r) for r in self.db.execute("SELECT id, type, unread, updated_at, last_read_at FROM thread WHERE source=?", (source,))}
             self.db.execute("DELETE FROM thread WHERE source=?", (source,))
+            if source == "Gitea":
+                # Gitea has no Done: an item marked Done here is left out until it changes there, and its
+                # record goes once Gitea no longer lists the item.
+                gone = {r["id"]: r["updated_at"] for r in self.db.execute("SELECT id, updated_at FROM dismissed")}
+                listed = {row.get("id") for row in rows}
+                for stale in [i for i in gone if i not in listed]:
+                    self.db.execute("DELETE FROM dismissed WHERE id=?", (stale,))
+                rows = [row for row in rows if row.get("id") not in gone or gone[row["id"]] != row.get("updated_at")]
             for row in rows:
                 old = previous.get(row.get("id"))
                 if old and row.get("type") == "WorkflowRun" and old.get("unread") == 0 and old.get("updated_at") == row.get("updated_at"):
@@ -916,8 +953,8 @@ class Mirror:
                 return {"ok": False, "message": "That Gitea item is no longer in the inbox."}
             if is_ignored_repo(self.conf, row["repo"]):
                 return {"ok": False, "message": "This repository is ignored in Advanced GitHub settings."}
-            if action != "read":
-                return {"ok": False, "message": "Only Mark read is available for Gitea items."}
+            if action not in ("read", "done"):
+                return {"ok": False, "message": "Only Mark read and Done are available for Gitea items."}
             if gitea_id.group(1) == "n":
                 try:
                     gitea.mark_read(str(self.conf.get("gitea_api_url") or ""), gitea_id.group(2), self.gitea_token)
@@ -927,6 +964,12 @@ class Mirror:
             else:
                 message = "Marked read in this inbox."
             now = self.clock()
+            if action == "done":
+                # Gitea has no Done of its own: read there, and kept out of this inbox until it changes.
+                kept = self.db.execute("SELECT updated_at FROM thread WHERE id=?", (str(thread),)).fetchone()
+                self.db.execute("INSERT OR REPLACE INTO dismissed VALUES(?, ?)", (str(thread), kept["updated_at"] if kept else None))
+                self.db.execute("DELETE FROM thread WHERE id=?", (str(thread),))
+                return {"ok": True, "message": "Marked done in this inbox" + (" and read on Gitea." if gitea_id.group(1) == "n" else ".")}
             self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (now, str(thread)))
             return {"ok": True, "message": message}
         if not THREAD_RE.match(str(thread)):
@@ -980,9 +1023,32 @@ class Mirror:
                 continue
             completed += 1
             n += self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE repo=? AND source='GitHub' AND unread=1", (now, target)).rowcount
-        if completed:
+        g = None if repo else self._read_all_gitea(now, failed)
+        if completed or g:
             self.cleanup_read_threads(now)
+        also = "" if g is None else f" and {g} on Gitea"
         if failed:
-            return {"ok": False, "message": f"Marked notifications read in {completed} repositories; "
+            return {"ok": False, "message": f"Marked notifications read in {completed} repositories{also}; "
                     f"failed in {len(failed)}: {'; '.join(failed)}"}
-        return {"ok": True, "message": f"Marked {n} read on GitHub."}
+        return {"ok": True, "message": f"Marked {n} read on GitHub{also}."}
+
+    def _read_all_gitea(self, now: float, failed: list) -> Optional[int]:
+        """Mark every unread Gitea item read: a notification on Gitea, thread by thread, so an ignored
+        repository keeps its state; an Actions run in this inbox only. ``None`` when Gitea is not set up."""
+        api_url = str(self.conf.get("gitea_api_url") or "").strip()
+        if not (api_url and str(self.conf.get("gitea_web_url") or "").strip() and self.gitea_token):
+            return None
+        done = 0
+        rows = [dict(r) for r in self.db.execute("SELECT id, repo FROM thread WHERE source='Gitea' AND unread=1")]
+        for row in rows:
+            if is_ignored_repo(self.conf, row["repo"]):
+                continue
+            kind, _, ident = row["id"].removeprefix("gitea:").partition(":")
+            if kind == "n":
+                try:
+                    gitea.mark_read(api_url, ident, self.gitea_token)
+                except gitea.GiteaError as exc:
+                    failed.append(f"Gitea {row['repo']}: {exc}")
+                    continue
+            done += self.db.execute("UPDATE thread SET unread=0, last_read_at=? WHERE id=?", (now, row["id"])).rowcount
+        return done

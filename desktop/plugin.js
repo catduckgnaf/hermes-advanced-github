@@ -95,7 +95,7 @@ function PrBadges({ pr }) {
   ]
 }
 
-function Thread({ ctx, t, act, busy, review, runs }) {
+function Thread({ ctx, t, act, busy, review, runs, multi }) {
   const send = action => act({ thread: t.id, action })
   const go = () => {
     open(ctx, t.url)
@@ -108,7 +108,7 @@ function Thread({ ctx, t, act, busy, review, runs }) {
         jsx('h3', { className: 'agh-row-title', children: t.title || t.repo }),
         jsxs('div', { className: 'agh-meta', children: [
           jsx(Badge, { variant: 'muted', size: 'xs', children: TYPE[t.type] || t.type || 'Thread' }),
-          t.source && t.source !== 'GitHub' && jsx(Badge, { variant: 'muted', size: 'xs', children: t.source }),
+          t.source && (multi || t.source !== 'GitHub') && jsx(Badge, { variant: 'muted', size: 'xs', children: t.source }),
           jsx(PrBadges, { pr: t.pr }),
           jsx('span', { children: [t.repo, REASON[t.reason] || t.reason.replace(/_/g, ' '), t.comment_url ? 'new comment' : '',
             ago(t.updated_at)].filter(Boolean).join(' · ') })
@@ -117,7 +117,9 @@ function Thread({ ctx, t, act, busy, review, runs }) {
     jsxs('div', { className: 'agh-actions', children: [
       jsx(Button, { size: 'sm', variant: 'outline', onClick: go, children: 'Open' }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
-      t.source === 'GitHub' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Remove it from your GitHub inbox',
+      jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
+        title: t.source === 'Gitea' ? 'Remove it from this inbox until it changes (Gitea has no Done; a notification is marked read there)'
+          : 'Remove it from your GitHub inbox',
         onClick: () => send('done'), children: 'Done' }),
       t.source === 'GitHub' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
         onClick: () => send('mute'), children: 'Unsubscribe' })
@@ -562,7 +564,8 @@ function Inbox({ ctx, data, category, setCategory, view }) {
   const act = useMutation({ mutationFn: body => ctx.rest('/act', { method: 'POST', body }), onSuccess: done,
     onError: err => host.notifyError(err, 'Could not update that inbox item.') })
   const readAll = useMutation({ mutationFn: () => ctx.rest('/read-all', { method: 'POST', body: {} }), onSuccess: done,
-    onError: err => host.notifyError(err, 'GitHub did not take that') })
+    onError: err => host.notifyError(err, 'Mark all read did not go through') })
+  const multi = (data?.sources || []).length > 1
   const per = data?.category_unread || {}
   const cats = (data?.categories || CATEGORIES).map(c => ({ id: c.id, label: per[c.id] ? `${c.label} ${per[c.id]}` : c.label }))
   const threads = data?.threads || []
@@ -571,7 +574,8 @@ function Inbox({ ctx, data, category, setCategory, view }) {
     jsx(SegmentedControl, { value: category, onChange: setCategory, options: cats }),
     jsx('span', { className: 'agh-fill' }),
     category !== 'waiting' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: readAll.isPending || !data?.unread,
-      title: 'Mark every notification read on GitHub', onClick: () => readAll.mutate(), children: 'Mark all read' })
+      title: multi ? 'Mark every notification read on GitHub and Gitea' : 'Mark every notification read on GitHub',
+      onClick: () => readAll.mutate(), children: 'Mark all read' })
   ] })
   let body
   if (category === 'waiting') {
@@ -581,7 +585,7 @@ function Inbox({ ctx, data, category, setCategory, view }) {
       description: category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
-      jsx(Thread, { ctx, t, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
+      jsx(Thread, { ctx, t, multi, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
   }
   return [jsx('div', { children: bar }, 'bar'), jsx('div', { children: body }, 'body')]
 }
@@ -634,15 +638,18 @@ function GitHubPage({ ctx }) {
       if (res && !res.ok && res.message) host.notify({ kind: 'info', message: res.message })
       queryClient.invalidateQueries({ queryKey: KEY })
     },
-    onError: err => host.notifyError(err, 'Could not reach GitHub') })
+    onError: err => host.notifyError(err, 'Could not refresh') })
   const data = query.data
+  // Which service and which account the page is showing, so it is never a guess whose inbox this is.
+  const accounts = (data?.sources || []).map(s =>
+    `${s.service} ${s.account ? `@${s.account}` : '(account unknown)'}${s.service === 'GitHub' ? '' : ` on ${s.host}`}`)
   const waiting = data?.category_unread?.waiting || 0
 
   // Unread / All at the top right, as in the Advanced Inbox.
   const head = jsxs('header', { className: 'agh-head', children: [
-    jsx('h2', { className: 'agh-title', children: 'GitHub' }),
+    jsx('h2', { className: 'agh-title', children: 'Advanced Git' }),
     jsx('span', { className: 'agh-sub', children: data
-      ? [data.login ? `@${data.login}` : '', `${data.unread} unread`, waiting ? `${waiting} PRs waiting` : '',
+      ? [accounts.length ? accounts.join(', ') : (data.login ? `GitHub @${data.login}` : ''), `${data.unread} unread`, waiting ? `${waiting} PRs waiting` : '',
           data.last_ok ? `checked ${ago(data.last_ok)}` : 'not checked yet'].filter(Boolean).join(' · ')
       : '' }),
     (query.isFetching || refresh.isPending) && jsx(GlyphSpinner, { ariaLabel: 'Refreshing' }),
@@ -666,7 +673,8 @@ function GitHubPage({ ctx }) {
   const note = data?.error && jsx('div', { className: 'agh-note', children: `Last poll failed: ${data.error}` })
   const foot = data && jsx('div', { className: 'agh-foot', children:
     `GitHub has no webhook for notifications, so the gateway checks every ${data.interval}s or so. ` +
-    'Read, Done and Unsubscribe change your inbox on github.com too.' })
+    'Read, Done and Unsubscribe change your inbox on github.com too.' +
+    (accounts.length > 1 ? ' On Gitea, Mark read marks the notification read there; Done also hides it here until it changes, and Actions runs are read and done in this inbox only.' : '') })
   // Settings is its own screen with Save and Cancel; the main page above keeps its state while it is open.
   if (screen === 'settings') {
     return jsx('div', { className: 'agh', children: jsx('div', { className: 'agh-inner', children:
@@ -799,8 +807,8 @@ export default {
 
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(GitHubPage, { ctx }) },
-      { id: 'open', area: PALETTE_AREA, data: { id: `${ID}.open`, label: 'Open GitHub notifications',
-        keywords: ['github', 'notifications', 'pull requests', 'pr', 'issues', 'ci'], run: () => host.navigate(PATH) } }
+      { id: 'open', area: PALETTE_AREA, data: { id: `${ID}.open`, label: 'Open Advanced Git',
+        keywords: ['git', 'github', 'gitea', 'notifications', 'pull requests', 'pr', 'issues', 'ci'], run: () => host.navigate(PATH) } }
     ])
     ctx.registerSettingsPage({ id: 'github', title: 'Advanced GitHub', icon: 'github', render: () => jsx(SettingsForm, { ctx }) })
 
@@ -812,7 +820,7 @@ export default {
       navUnread = unread
       disposeNav()
       disposeNav = ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, order: 52,
-        data: { path: PATH, label: unread ? `GitHub ${unread}` : 'GitHub', codicon: 'github' } })
+        data: { path: PATH, label: unread ? `Advanced Git ${unread}` : 'Advanced Git', codicon: 'github' } })
     }
     nav(0)
 

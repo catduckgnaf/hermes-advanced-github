@@ -66,6 +66,15 @@ def mark_read(api_base: str, notification_id: str, token: str) -> None:
     request("PATCH", f"{base}/notifications/threads/{notification_id}", token)
 
 
+def login(api_base: str, token: str, fetch_json: Callable[[str, str], Any] = None) -> str:
+    """The account the token belongs to (``GET /user``), for the page to show. Empty when unknown."""
+    base = api_base.strip().rstrip("/")
+    if urllib.parse.urlsplit(base).scheme != "https" or not token:
+        return ""
+    me = (fetch_json or fetch)(f"{base}/user", token)
+    return str((me or {}).get("login") or "")[:100] if isinstance(me, dict) else ""
+
+
 def _time(value: Any) -> Optional[float]:
     if not value:
         return None

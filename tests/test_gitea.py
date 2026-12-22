@@ -4,6 +4,7 @@ import sys
 
 core = sys.modules["advanced_github"].core
 adapter = core.gitea
+REAL_LOGIN = adapter.login  # conftest stubs the lookup for every test; this is the real one
 
 
 def fake_github(notes=()):
@@ -161,3 +162,164 @@ def test_gitea_action_run_links_survive_a_url_prefix_deployment():
     rows = adapter.poll("https://api.example.test/gitea/api/v1", "https://git.example.test/gitea", "secret",
         lambda url, token: [] if "/notifications?" in url else {"workflow_runs": [run]})
     assert rows[0]["url"] == "https://git.example.test/gitea/team/app/actions/runs/99"
+
+
+def _gitea_mirror(tmp_path, monkeypatch, rows, login="gitea-user"):
+    monkeypatch.setattr(core, "env_token", lambda: "github-token")
+    monkeypatch.setattr(adapter, "secret", lambda: "gitea-token")
+    monkeypatch.setattr(adapter, "poll", lambda api, web, token: [dict(r) for r in rows])
+    monkeypatch.setattr(adapter, "login", lambda api, token: login)
+    conf = dict(core.DEFAULTS, gitea_api_url="https://api.example.test/api/v1", gitea_web_url="https://git.example.test")
+    return core.Mirror(tmp_path, fetch=fake_github([gh_note()]), conf=conf)
+
+
+def _gitea_rows():
+    base = {"repo": "team/app", "unread": 1, "updated_at": 1800000000.0, "last_read_at": None, "api_url": "",
+            "comment_url": "", "private": 1, "source": "Gitea"}
+    return [dict(base, id="gitea:r:12", type="WorkflowRun", title="CI passed", reason="success",
+                 url="https://git.example.test/team/app/actions/runs/12"),
+            dict(base, id="gitea:n:13", type="Issue", title="Issue update", reason="mention",
+                 url="https://git.example.test/team/app/issues/13")]
+
+
+def test_page_is_told_each_service_and_its_account(tmp_path, monkeypatch):
+    mirror = _gitea_mirror(tmp_path, monkeypatch, _gitea_rows())
+    try:
+        mirror.poll(force=True)
+        assert mirror.status()["sources"] == [
+            {"service": "GitHub", "host": "github.com", "account": "user"},
+            {"service": "Gitea", "host": "git.example.test", "account": "gitea-user"}]
+    finally:
+        mirror.close()
+
+
+def test_only_github_is_listed_when_gitea_is_not_configured(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "env_token", lambda: "github-token")
+    mirror = core.Mirror(tmp_path, fetch=fake_github([gh_note()]), conf=dict(core.DEFAULTS))
+    try:
+        mirror.poll(force=True)
+        assert mirror.status()["sources"] == [{"service": "GitHub", "host": "github.com", "account": "user"}]
+    finally:
+        mirror.close()
+
+
+def test_mark_all_read_includes_gitea_notifications_and_runs(tmp_path, monkeypatch):
+    rows = _gitea_rows()
+    mirror = _gitea_mirror(tmp_path, monkeypatch, rows)
+    try:
+        mirror.poll(force=True)
+        assert mirror.counts()["unread"] == 3
+        marked = []
+        monkeypatch.setattr(adapter, "mark_read", lambda api, ident, token: marked.append(ident))
+        out = mirror.read_all()
+        assert out == {"ok": True, "message": "Marked 1 read on GitHub and 2 on Gitea."}
+        assert marked == ["13"]  # the notification on Gitea; the Actions run is local only
+        assert not [t for t in mirror.threads("unread") if t["source"] == "Gitea"]
+        mirror.poll(force=True)  # Gitea still lists the run as it was: it stays read here
+        assert not [t for t in mirror.threads("unread") if t["id"] == "gitea:r:12"]
+    finally:
+        mirror.close()
+
+
+def test_mark_all_read_reports_a_gitea_failure_and_keeps_that_item_unread(tmp_path, monkeypatch):
+    mirror = _gitea_mirror(tmp_path, monkeypatch, _gitea_rows())
+    try:
+        mirror.poll(force=True)
+        def refuse(api, ident, token):
+            raise adapter.GiteaError("Gitea request failed: HTTP 403")
+        monkeypatch.setattr(adapter, "mark_read", refuse)
+        out = mirror.read_all()
+        assert not out["ok"] and "Gitea team/app: Gitea request failed: HTTP 403" in out["message"]
+        assert [t["id"] for t in mirror.threads("unread") if t["source"] == "Gitea"] == ["gitea:n:13"]
+    finally:
+        mirror.close()
+
+
+def test_done_removes_a_gitea_item_until_it_changes(tmp_path, monkeypatch):
+    rows = _gitea_rows()
+    mirror = _gitea_mirror(tmp_path, monkeypatch, rows)
+    try:
+        mirror.poll(force=True)
+        marked = []
+        monkeypatch.setattr(adapter, "mark_read", lambda api, ident, token: marked.append(ident))
+        assert mirror.act("gitea:r:12", "done") == {"ok": True, "message": "Marked done in this inbox."}
+        assert mirror.act("gitea:n:13", "done")["message"] == "Marked done in this inbox and read on Gitea."
+        assert marked == ["13"]
+        assert not mirror.act("gitea:n:13", "mute")["ok"] and not mirror.act("gitea:r:12", "done")["ok"]
+        mirror.poll(force=True)  # Gitea lists both again, unchanged: they stay out
+        assert [t["id"] for t in mirror.threads("all")] == ["1"]
+        rows[0]["updated_at"] = 1800000500.0  # the run finished again
+        mirror.poll(force=True)
+        assert [t["id"] for t in mirror.threads("all") if t["source"] == "Gitea"] == ["gitea:r:12"]
+        del rows[1]  # Gitea no longer lists the notification: its record goes too
+        mirror.poll(force=True)
+        assert [r["id"] for r in mirror.db.execute("SELECT id FROM dismissed")] == ["gitea:r:12"]
+    finally:
+        mirror.close()
+
+
+def test_gitea_login_reads_the_user_endpoint_over_https_only():
+    seen = []
+    def fetch_json(url, token):
+        seen.append((url, token))
+        return {"login": "andrew"}
+    assert REAL_LOGIN("https://api.example.test/api/v1/", "secret", fetch_json) == "andrew"
+    assert seen == [("https://api.example.test/api/v1/user", "secret")]
+    assert REAL_LOGIN("http://api.example.test/api/v1", "secret", fetch_json) == "" and len(seen) == 1
+
+
+def test_a_changed_token_looks_the_account_up_again(tmp_path, monkeypatch):
+    mirror = _gitea_mirror(tmp_path, monkeypatch, _gitea_rows(), login="first")
+    try:
+        mirror.poll(force=True)
+        assert mirror.status()["sources"][1]["account"] == "first"
+        asked = []
+        monkeypatch.setattr(adapter, "login", lambda api, token: asked.append(token) or "second")
+        mirror.poll(force=True)  # same URL, same token: the cached account stands
+        assert asked == [] and mirror.status()["sources"][1]["account"] == "first"
+        mirror.gitea_token = "another-token"
+        mirror.poll(force=True)
+        assert asked == ["another-token"] and mirror.status()["sources"][1]["account"] == "second"
+        def refuse(api, token):
+            raise adapter.GiteaError("Gitea request failed: HTTP 401")
+        monkeypatch.setattr(adapter, "login", refuse)
+        mirror.gitea_token = "third-token"
+        mirror.poll(force=True)  # unknown is shown rather than the previous token's account
+        assert mirror.status()["sources"][1]["account"] is None
+    finally:
+        mirror.close()
+
+
+def test_a_changed_github_token_looks_the_account_up_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "env_token", lambda: "github-token")
+    logins = iter(["first", "second"])
+    def fetch(method, url, headers, body):
+        if url.endswith("/user"):
+            return 200, {}, json.dumps({"login": next(logins)}).encode()
+        return fake_github([gh_note()])(method, url, headers, body)
+    mirror = core.Mirror(tmp_path, fetch=fetch, conf=dict(core.DEFAULTS))
+    try:
+        mirror.poll(force=True)
+        mirror.poll(force=True)
+        assert mirror.status()["login"] == "first"
+        mirror.env_token = "replaced-token"
+        mirror.poll(force=True)
+        assert mirror.status()["login"] == "second"
+    finally:
+        mirror.close()
+
+
+def test_a_failed_poll_after_a_token_change_does_not_keep_the_old_account(tmp_path, monkeypatch):
+    mirror = _gitea_mirror(tmp_path, monkeypatch, _gitea_rows(), login="first")
+    try:
+        mirror.poll(force=True)
+        assert mirror.status()["sources"][1]["account"] == "first"
+        def refuse(api, web, token):
+            raise adapter.GiteaError("Gitea request failed: HTTP 401")
+        monkeypatch.setattr(adapter, "poll", refuse)
+        mirror.gitea_token = "replaced-token"
+        mirror.poll(force=True)
+        assert mirror.status()["sources"][1]["account"] is None
+        assert "401" in mirror.status()["error"]
+    finally:
+        mirror.close()
