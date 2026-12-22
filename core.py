@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 PR_FIELDS = """fragment P on PullRequest { number title url state isDraft reviewDecision updatedAt
   author { login } repository { nameWithOwner }
   comments(last: 1) { nodes { body createdAt author { login } url } }
-  reviews(last: 1) { nodes { body submittedAt author { login } url comments(first: 100) { nodes { body path createdAt author { login } url } } } }
+  reviews(last: 1) { nodes { body submittedAt author { login } url } }
+  reviewThreads(last: 100) { nodes { comments(last: 1) { nodes { body path createdAt author { login } url } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
@@ -488,11 +489,15 @@ def pr_row(node: dict) -> Optional[dict]:
         if review and str(review.get("body") or "").strip():
             comments.append({"kind": "review", "body": str(review.get("body") or ""), "created_at": review.get("submittedAt"),
                              "author": ((review.get("author") or {}).get("login") or "Unknown"), "url": review.get("url") or ""})
-        for item in ((review or {}).get("comments") or {}).get("nodes") or []:
-            if item and str(item.get("body") or "").strip():
-                comments.append({"kind": "inline", "body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
-                                 "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or "",
-                                 "path": item.get("path") or ""})
+    # Review threads span every review, unlike reviews(last: 1). Use the newest
+    # comment in each thread so an older review's recent reply can be previewed.
+    for thread in ((node.get("reviewThreads") or {}).get("nodes") or []):
+        items = ((thread or {}).get("comments") or {}).get("nodes") or []
+        item = items[-1] if items else None
+        if item and str(item.get("body") or "").strip():
+            comments.append({"kind": "inline", "body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
+                             "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or "",
+                             "path": item.get("path") or ""})
     comments.sort(key=lambda c: _ts(c.get("created_at")) or 0, reverse=True)
     return {"key": f"{repo}#{node['number']}", "repo": repo, "number": int(node["number"]),
             "title": (node.get("title") or "")[:300], "url": node.get("url") or "",

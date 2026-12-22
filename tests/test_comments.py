@@ -11,9 +11,12 @@ def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
     node["comments"] = {"nodes": [{"body": "Conversation note", "createdAt": "2026-12-20T09:00:00Z",
         "author": {"login": "reviewer-a"}, "url": "https://github.com/sample/app/pull/7#issuecomment-3"}]}
     node["reviews"] = {"nodes": [{"body": "", "submittedAt": "2026-12-20T11:00:00Z", "author": {"login": "reviewer-b"},
-        "url": "https://github.com/sample/app/pull/7#pullrequestreview-5", "comments": {"nodes": [
-            {"body": "Inline note", "path": "src/sample.py", "createdAt": "2026-12-20T10:00:00Z",
-             "author": {"login": "reviewer-c"}, "url": "https://github.com/sample/app/pull/7#discussion_r4"}]}}]}
+        "url": "https://github.com/sample/app/pull/7#pullrequestreview-5"}]}
+    # This thread belongs to an earlier review, but its comment is newer than the
+    # latest review summary and must still be eligible for the preview.
+    node["reviewThreads"] = {"nodes": [{"comments": {"nodes": [
+        {"body": "Inline note", "path": "src/sample.py", "createdAt": "2026-12-20T12:00:00Z",
+         "author": {"login": "reviewer-c"}, "url": "https://github.com/sample/app/pull/7#discussion_r4"}]}}]}
     result = core.pr_row(node)
     comments = json.loads(result["comments"])
     assert [comment["kind"] for comment in comments] == ["inline", "conversation"]
@@ -56,13 +59,11 @@ def test_expanded_comments_read_latest_page_when_paginated(gh, monkeypatch):
     monkeypatch.setattr(mirror, "_call", get)
     comments = mirror.comment_details("sample/app", 7)
     assert comments[0]["body"] == "Newest invented comment"
-    assert calls == [
-        "/repos/sample/app/issues/7/comments?per_page=100&page=1",
-        "/repos/sample/app/issues/7/comments?per_page=100&page=3",
-        "/repos/sample/app/pulls/7/reviews?per_page=100&page=1",
-        "/repos/sample/app/pulls/7/reviews?per_page=100&page=3",
-        "/repos/sample/app/pulls/7/comments?per_page=100&page=1",
-        "/repos/sample/app/pulls/7/comments?per_page=100&page=3",
+    assert [endpoint.rsplit("page=", 1)[-1] for endpoint in calls] == ["1", "3", "1", "3", "1", "3"]
+    assert [endpoint.split("?", 1)[0] for endpoint in calls] == [
+        "/repos/sample/app/issues/7/comments", "/repos/sample/app/issues/7/comments",
+        "/repos/sample/app/pulls/7/reviews", "/repos/sample/app/pulls/7/reviews",
+        "/repos/sample/app/pulls/7/comments", "/repos/sample/app/pulls/7/comments",
     ]
 
 
