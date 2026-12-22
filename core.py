@@ -766,9 +766,9 @@ class Mirror:
             declarations, fields, variables = [], [], {}
             for i, (_, repo, number, _) in enumerate(batch):
                 owner, name = repo.split("/", 1)
-                declarations.append(f"$io{i}: String!, $in{i}: String!, $ip{i}: Int!")
-                fields.append(f"i{i}: repository(owner: $io{i}, name: $in{i}) {{ issue(number: $ip{i}) {{ comments(last: 1) {{ nodes {{ body createdAt author {{ login }} url }} }} }} }}")
-                variables.update({f"io{i}": owner, f"in{i}": name, f"ip{i}": number})
+                declarations.append(f"$io{i}: String!, $ip{i}: Int!")
+                fields.append(f"i{i}: repository(owner: $io{i}, name: $ip{i}) {{ issue(number: $ip{i}) {{ comments(last: 1) {{ nodes {{ body createdAt author {{ login }} url }} }} }} }}")
+                variables.update({f"io{i}": owner, f"ip{i}": number})
             data = self._graphql(f"query({', '.join(declarations)}) {{ {' '.join(fields)} }}", variables)
             for i, (thread_id, _, _, updated_at) in enumerate(batch):
                 nodes = (((data.get(f"i{i}") or {}).get("issue") or {}).get("comments") or {}).get("nodes") or []
@@ -918,13 +918,20 @@ class Mirror:
             issue_only = bool(known and issue_match and not match)
         if not known:
             raise GitHubError("Unknown pull request or issue.")
-        endpoints = [(f"/repos/{repo}/issues/{number}/comments?per_page=100", "conversation")]
+        endpoints = [(f"/repos/{repo}/issues/{number}/comments?per_page=100&page=1", "conversation")]
         if not issue_only:
-            endpoints.extend([(f"/repos/{repo}/pulls/{number}/reviews?per_page=100", "review"),
-                              (f"/repos/{repo}/pulls/{number}/comments?per_page=100", "inline")])
+            endpoints.extend([(f"/repos/{repo}/pulls/{number}/reviews?per_page=100&page=1", "review"),
+                              (f"/repos/{repo}/pulls/{number}/comments?per_page=100&page=1", "inline")])
         out = []
         for endpoint, kind in endpoints:
-            _, _, rows = self._call("GET", endpoint)
+            _, headers, rows = self._call("GET", endpoint)
+            # GitHub orders these collections oldest first. When paginated, read the last page
+            # instead of walking every page; it contains the newest comments we need to display.
+            links = next((value for key, value in (headers or {}).items() if str(key).lower() == "link"), "")
+            last = re.search(r"<[^>]*[?&]page=(\d+)[^>]*>;\s*rel=\"last\"", str(links))
+            if last and int(last.group(1)) > 1:
+                endpoint = endpoint.replace("page=1", f"page={last.group(1)}")
+                _, _, rows = self._call("GET", endpoint)
             for item in rows if isinstance(rows, list) else []:
                 body = str(item.get("body") or "")
                 if not body.strip():

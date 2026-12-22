@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_github import core, note, pr_node, service
+from tests.test_github import core, note, pr_node, service
 
 
 def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
@@ -36,9 +36,34 @@ def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     monkeypatch.setattr(mirror, "_call", get)
     result = mirror.comment_details("sample/app", 7)
     assert [comment["kind"] for comment in result] == ["review", "inline", "conversation"]
-    assert calls == ["/repos/sample/app/issues/7/comments?per_page=100",
-                     "/repos/sample/app/pulls/7/reviews?per_page=100",
-                     "/repos/sample/app/pulls/7/comments?per_page=100"]
+    assert calls == ["/repos/sample/app/issues/7/comments?per_page=100&page=1",
+                     "/repos/sample/app/pulls/7/reviews?per_page=100&page=1",
+                     "/repos/sample/app/pulls/7/comments?per_page=100&page=1"]
+
+
+def test_expanded_comments_read_latest_page_when_paginated(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror._replace("pr", [core.pr_row(pr_node("sample/app", 7, "Invented request"))])
+    calls = []
+
+    def get(method, endpoint, **kwargs):
+        calls.append(endpoint)
+        if endpoint.endswith("page=1"):
+            return 200, {"Link": '<https://api.github.com/repos/sample/app/comments?per_page=100&page=3>; rel="last"'}, []
+        return 200, {}, [{"body": "Newest invented comment", "created_at": "2026-12-20T12:00:00Z",
+                          "user": {"login": "reviewer-a"}, "html_url": "https://github.com/sample/app/pull/7"}]
+
+    monkeypatch.setattr(mirror, "_call", get)
+    comments = mirror.comment_details("sample/app", 7)
+    assert comments[0]["body"] == "Newest invented comment"
+    assert calls == [
+        "/repos/sample/app/issues/7/comments?per_page=100&page=1",
+        "/repos/sample/app/issues/7/comments?per_page=100&page=3",
+        "/repos/sample/app/pulls/7/reviews?per_page=100&page=1",
+        "/repos/sample/app/pulls/7/reviews?per_page=100&page=3",
+        "/repos/sample/app/pulls/7/comments?per_page=100&page=1",
+        "/repos/sample/app/pulls/7/comments?per_page=100&page=3",
+    ]
 
 
 def test_unknown_thread_is_rejected_without_a_github_request(gh):
