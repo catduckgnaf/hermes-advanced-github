@@ -266,3 +266,44 @@ def test_gitea_login_reads_the_user_endpoint_over_https_only():
     assert REAL_LOGIN("https://api.example.test/api/v1/", "secret", fetch_json) == "andrew"
     assert seen == [("https://api.example.test/api/v1/user", "secret")]
     assert REAL_LOGIN("http://api.example.test/api/v1", "secret", fetch_json) == "" and len(seen) == 1
+
+
+def test_a_changed_token_looks_the_account_up_again(tmp_path, monkeypatch):
+    mirror = _gitea_mirror(tmp_path, monkeypatch, _gitea_rows(), login="first")
+    try:
+        mirror.poll(force=True)
+        assert mirror.status()["sources"][1]["account"] == "first"
+        asked = []
+        monkeypatch.setattr(adapter, "login", lambda api, token: asked.append(token) or "second")
+        mirror.poll(force=True)  # same URL, same token: the cached account stands
+        assert asked == [] and mirror.status()["sources"][1]["account"] == "first"
+        mirror.gitea_token = "another-token"
+        mirror.poll(force=True)
+        assert asked == ["another-token"] and mirror.status()["sources"][1]["account"] == "second"
+        def refuse(api, token):
+            raise adapter.GiteaError("Gitea request failed: HTTP 401")
+        monkeypatch.setattr(adapter, "login", refuse)
+        mirror.gitea_token = "third-token"
+        mirror.poll(force=True)  # unknown is shown rather than the previous token's account
+        assert mirror.status()["sources"][1]["account"] is None
+    finally:
+        mirror.close()
+
+
+def test_a_changed_github_token_looks_the_account_up_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "env_token", lambda: "github-token")
+    logins = iter(["first", "second"])
+    def fetch(method, url, headers, body):
+        if url.endswith("/user"):
+            return 200, {}, json.dumps({"login": next(logins)}).encode()
+        return fake_github([gh_note()])(method, url, headers, body)
+    mirror = core.Mirror(tmp_path, fetch=fetch, conf=dict(core.DEFAULTS))
+    try:
+        mirror.poll(force=True)
+        mirror.poll(force=True)
+        assert mirror.status()["login"] == "first"
+        mirror.env_token = "replaced-token"
+        mirror.poll(force=True)
+        assert mirror.status()["login"] == "second"
+    finally:
+        mirror.close()

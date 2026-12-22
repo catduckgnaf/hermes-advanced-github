@@ -13,6 +13,7 @@ opts a profile into one mirror under the root home instead. Stdlib only; the tok
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -510,6 +511,12 @@ def pr_key_of(api_url: str) -> str:
 
 # --------------------------------------------------------------------------- the mirror
 
+def credential_mark(*parts: str) -> str:
+    """A short one-way mark of a service and its token, kept beside a cached login so a changed token is
+    noticed and the account is looked up again. It cannot be turned back into the token."""
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
+
+
 class Mirror:
     """The local copy of the inbox and pull requests, plus the calls that change them on GitHub."""
 
@@ -636,9 +643,11 @@ class Mirror:
                     rows = gitea.poll(api_url, web_url, self.gitea_token)
                     self._replace_source("Gitea", rows)
                     self.set_meta(gitea_error="")
-                    if self.meta("gitea_login_for") != api_url:
+                    mark = credential_mark(api_url, self.gitea_token)
+                    if self.meta("gitea_login_for") != mark:  # first poll, or the URL or token changed
+                        self.set_meta(gitea_login="")  # never show the previous token's account
                         try:  # shown on the page only; a failure here never fails the poll
-                            self.set_meta(gitea_login=gitea.login(api_url, self.gitea_token), gitea_login_for=api_url)
+                            self.set_meta(gitea_login=gitea.login(api_url, self.gitea_token), gitea_login_for=mark)
                         except gitea.GiteaError:
                             pass
                 except gitea.GiteaError as exc:
@@ -653,9 +662,10 @@ class Mirror:
         return "changed" if self._signature() != before else "unchanged"
 
     def _poll_inbox(self, now: float, force: bool) -> str:
-        if not self.meta("login"):
+        mark = credential_mark("github", self.env_token or "")
+        if not self.meta("login") or self.meta("login_for") != mark:  # first poll, or the token changed
             _, _, me = self._call("GET", "/user")
-            self.set_meta(login=(me or {}).get("login") or "")
+            self.set_meta(login=(me or {}).get("login") or "", login_for=mark)
         headers = {}
         conditional = bool(not force and self.meta("modified") and now - self._f("last_full") < FULL_EVERY)
         if conditional:
