@@ -14,6 +14,9 @@ const EVENT = `plugin.${ID}.changed`
 const KEY = [ID, 'items']
 const POLL_MS = 30_000
 const WATCH_MS = 60_000
+const COMMENT_PREVIEW_CHARS = 280
+const COMMENT_BODY_CHARS = 4_000
+const COMMENT_COUNT = 5
 // Shown before the first answer; the backend's list wins once it answers.
 const CATEGORIES = [
   { id: 'all', label: 'All' }, { id: 'comments', label: 'Comments' }, { id: 'issues', label: 'Issues' },
@@ -55,7 +58,11 @@ const CSS = `
 .agh-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px}
 .agh-review-button{min-height:44px;padding-inline:14px;font-size:13px;font-weight:600}
 .agh-note{font-size:12px;line-height:18px;color:var(--ui-text-secondary);padding:8px 12px;border-radius:8px;background:var(--ui-bg-secondary)}
-.agh-foot{font-size:11px;color:var(--ui-text-quaternary)}
+ .agh-foot{font-size:11px;color:var(--ui-text-quaternary)}
+.agh-comments{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap;margin-top:2px}
+.agh-comment-preview,.agh-comment-body{font-size:12px;line-height:18px;color:var(--ui-text-secondary);white-space:pre-wrap;overflow-wrap:anywhere}
+.agh-comment-list{display:flex;flex-direction:column;gap:8px;width:100%;padding:8px 12px;border-radius:8px;background:var(--ui-bg-secondary)}
+.agh-comment{display:flex;flex-direction:column;align-items:flex-start;gap:3px}
 .agh-settings{display:flex;flex-direction:column;gap:10px;max-width:560px;padding:4px 0}
 .agh-settings h3{font-size:13px;font-weight:600;margin:0}
 .agh-settings p{font-size:12px;line-height:18px;color:var(--ui-text-secondary);margin:0}
@@ -95,6 +102,44 @@ function PrBadges({ pr }) {
   ]
 }
 
+function CommentPanel({ ctx, repo, number, thread, preview, updated }) {
+  const [expanded, setExpanded] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState(null)
+  const load = async e => {
+    e?.stopPropagation?.()
+    if (expanded) { setExpanded(false); return }
+    setExpanded(true)
+    if (result) return
+    setLoading(true)
+    try {
+      const q = new URLSearchParams({ repo, number: String(number), ...(thread ? { thread } : {}) })
+      const response = await ctx.rest(`/comments?${q}`)
+      setResult(response?.ok ? { comments: response.comments || [] } : { error: response?.message || 'Comments unavailable.' })
+    } catch (err) { setResult({ error: err?.message || 'Comments unavailable.' }) }
+    finally { setLoading(false) }
+  }
+  const rows = (result?.comments || []).slice(0, COMMENT_COUNT)
+  const display = comment => {
+    const cut = comment.body.length > (expanded ? COMMENT_BODY_CHARS : COMMENT_PREVIEW_CHARS)
+    const text = cut ? comment.body.slice(0, expanded ? COMMENT_BODY_CHARS : COMMENT_PREVIEW_CHARS).trimEnd() : comment.body
+    return `${text}${cut ? (expanded ? ' [cut]' : '…') : ''}`
+  }
+  return jsxs('div', { className: 'agh-comments', onClick: e => e.stopPropagation(), children: [
+    preview && jsx('div', { className: 'agh-comment-preview', children:
+      `${preview.author || 'Unknown'} · ${preview.created_at ? relativeTime(Date.parse(preview.created_at)) : 'recently'} · ${display(preview)}` }),
+    jsx(Button, { size: 'sm', variant: 'ghost', onClick: load, 'aria-expanded': expanded, children: expanded ? 'Collapse comments' : 'Expand comments' }),
+    expanded && (loading ? jsx('div', { role: 'status', className: 'agh-note', children: 'Loading comments…' })
+      : result?.error ? jsx('div', { role: 'status', className: 'agh-note', children: result.error })
+      : !rows.length ? jsx('div', { role: 'status', className: 'agh-note', children: 'No comments available, or this pull request is deleted or inaccessible.' })
+      : jsx('div', { className: 'agh-comment-list', children: rows.map((comment, i) => jsxs('div', { className: 'agh-comment', children: [
+        jsx('div', { className: 'agh-meta', children: `${comment.author || 'Unknown'} · ${comment.kind}${comment.path ? ` · ${comment.path}` : ''}` }),
+        jsx('div', { className: 'agh-comment-body', children: display(comment) }),
+        comment.url && jsx(Button, { size: 'sm', variant: 'ghost', onClick: e => { e.stopPropagation(); open(ctx, comment.url) }, children: 'Open on GitHub' })
+      ] }, `${comment.url || i}`)) }))
+  ] })
+}
+
 function Thread({ ctx, t, act, busy, review, runs, multi }) {
   const send = action => act({ thread: t.id, action })
   const go = () => {
@@ -114,6 +159,11 @@ function Thread({ ctx, t, act, busy, review, runs, multi }) {
             ago(t.updated_at)].filter(Boolean).join(' · ') })
         ] })
       ] }),
+    t.source === 'GitHub' && t.comment_key && (() => {
+      const split = t.comment_key.lastIndexOf('#')
+      return split > 0 ? jsx(CommentPanel, { ctx, repo: t.comment_key.slice(0, split), number: Number(t.comment_key.slice(split + 1)),
+        thread: t.id, preview: t.comment_preview?.[0] }) : null
+    })(),
     jsxs('div', { className: 'agh-actions', children: [
       jsx(Button, { size: 'sm', variant: 'outline', onClick: go, children: 'Open' }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
@@ -552,6 +602,9 @@ function PullRequest({ ctx, pr, review, runs }) {
             .filter(Boolean).join(' · ') })
         ] })
       ] }),
+    jsx(CommentPanel, { ctx, repo: pr.repo, number: pr.number, preview: (() => {
+      try { return JSON.parse(pr.comments || '[]')[0] || null } catch { return null }
+    })() }),
     pr.state === 'open' && jsx(PrActions, { ctx, review, runs: runs?.[`${pr.repo}#${pr.number}`], pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
   ] })
 }
@@ -601,7 +654,7 @@ function PullRequests({ ctx, data }) {
   }
   return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
     jsx('div', { className: 'agh-group', children: `${title} · ${rows.length}` }, `${title}-h`),
-    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review }, `${title}-${pr.key}`))
+    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review }, `${title}-${pr.key}:${pr.updated_at}`))
   ]) })
 }
 

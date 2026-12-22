@@ -62,6 +62,11 @@ def items(view: str = "unread", category: str = "all") -> dict:
     return _service().items(view=view, category=category)
 
 
+@router.get("/comments")
+def comments(repo: str, number: int, thread: Optional[str] = None) -> dict:
+    return _service().comments(repo, number, thread)
+
+
 @router.post("/act")
 def act(body: Act) -> dict:
     return _service().act(body.thread, body.action)

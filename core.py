@@ -35,10 +35,11 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
+ISSUE_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/issues/(\d+)$")
 DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ignored_repositories": "",
             # Automatic local cleanup for already-read inbox threads (0 disables each limit; local mirror only).
             "read_cleanup_max_age_days": 0, "read_cleanup_max_items": 0,
@@ -77,19 +78,21 @@ CI = {"SUCCESS": "success", "FAILURE": "failure", "ERROR": "failure", "PENDING":
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS thread(
   id TEXT PRIMARY KEY, repo TEXT NOT NULL, type TEXT, title TEXT, reason TEXT, unread INTEGER NOT NULL,
-  updated_at REAL, last_read_at REAL, url TEXT, api_url TEXT, comment_url TEXT,
-  private INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'GitHub');
+  updated_at REAL, last_read_at REAL, url TEXT, api_url TEXT, comment_url TEXT, comment_preview TEXT NOT NULL DEFAULT '',
+  comment_preview_updated_at REAL, private INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'GitHub');
 CREATE TABLE IF NOT EXISTS pr(
   key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, url TEXT, author TEXT,
   state TEXT, draft INTEGER NOT NULL DEFAULT 0, ci TEXT, review TEXT, updated_at REAL,
   mine INTEGER NOT NULL DEFAULT 0, review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0,
-  in_my_repos INTEGER NOT NULL DEFAULT 0);
+  in_my_repos INTEGER NOT NULL DEFAULT 0, comments TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 """
 
 PR_FIELDS = """fragment P on PullRequest { number title url state isDraft reviewDecision updatedAt
   author { login } repository { nameWithOwner }
+  comments(last: 1) { nodes { body createdAt author { login } url } }
+  reviews(last: 1) { nodes { body submittedAt author { login } url comments(first: 100) { nodes { body path createdAt author { login } url } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
@@ -476,11 +479,32 @@ def pr_row(node: dict) -> Optional[dict]:
     commits = ((node.get("commits") or {}).get("nodes") or [{}])
     rollup = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state")
     repo = node["repository"]["nameWithOwner"]
+    comments = []
+    for item in ((node.get("comments") or {}).get("nodes") or []):
+        if item and str(item.get("body") or "").strip():
+            comments.append({"kind": "conversation", "body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
+                             "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""})
+    for review in ((node.get("reviews") or {}).get("nodes") or []):
+        if review and str(review.get("body") or "").strip():
+            comments.append({"kind": "review", "body": str(review.get("body") or ""), "created_at": review.get("submittedAt"),
+                             "author": ((review.get("author") or {}).get("login") or "Unknown"), "url": review.get("url") or ""})
+        for item in ((review or {}).get("comments") or {}).get("nodes") or []:
+            if item and str(item.get("body") or "").strip():
+                comments.append({"kind": "inline", "body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
+                                 "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or "",
+                                 "path": item.get("path") or ""})
+    comments.sort(key=lambda c: _ts(c.get("created_at")) or 0, reverse=True)
     return {"key": f"{repo}#{node['number']}", "repo": repo, "number": int(node["number"]),
             "title": (node.get("title") or "")[:300], "url": node.get("url") or "",
             "author": (node.get("author") or {}).get("login") or "", "state": (node.get("state") or "").lower(),
             "draft": 1 if node.get("isDraft") else 0, "ci": CI.get(str(rollup or ""), ""),
-            "review": (node.get("reviewDecision") or "").lower(), "updated_at": _ts(node.get("updatedAt"))}
+            "review": (node.get("reviewDecision") or "").lower(), "updated_at": _ts(node.get("updatedAt")),
+            "comments": json.dumps(comments[:5], ensure_ascii=False)}
+
+
+def comment_key_of(api_url: str) -> str:
+    m = PR_API_RE.fullmatch(api_url or "") or ISSUE_API_RE.fullmatch(api_url or "")
+    return f"{m.group(1)}/{m.group(2)}#{m.group(3)}" if m else ""
 
 
 def categories(t: dict, prs: dict) -> list[str]:
@@ -732,6 +756,27 @@ class Mirror:
                     row = pr_row(node)
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
+        issue_rows = []
+        for row in self.db.execute("SELECT id, repo, api_url, updated_at FROM thread WHERE source='GitHub' AND type='Issue' AND (comment_preview_updated_at IS NULL OR comment_preview_updated_at != updated_at)"):
+            match = ISSUE_API_RE.fullmatch(row["api_url"] or "")
+            if match:
+                issue_rows.append((row["id"], row["repo"], int(match.group(3)), row["updated_at"]))
+        for start in range(0, len(issue_rows), PR_BATCH):
+            batch = issue_rows[start:start + PR_BATCH]
+            declarations, fields, variables = [], [], {}
+            for i, (_, repo, number, _) in enumerate(batch):
+                owner, name = repo.split("/", 1)
+                declarations.append(f"$io{i}: String!, $in{i}: String!, $ip{i}: Int!")
+                fields.append(f"i{i}: repository(owner: $io{i}, name: $in{i}) {{ issue(number: $ip{i}) {{ comments(last: 1) {{ nodes {{ body createdAt author {{ login }} url }} }} }} }}")
+                variables.update({f"io{i}": owner, f"in{i}": name, f"ip{i}": number})
+            data = self._graphql(f"query({', '.join(declarations)}) {{ {' '.join(fields)} }}", variables)
+            for i, (thread_id, _, _, updated_at) in enumerate(batch):
+                nodes = (((data.get(f"i{i}") or {}).get("issue") or {}).get("comments") or {}).get("nodes") or []
+                item = nodes[-1] if nodes else {}
+                preview = {"body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
+                           "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""}
+                self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
+                                (json.dumps(preview) if preview["body"].strip() else "", updated_at, thread_id))
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
         self._replace("pr", rows)
         self.set_meta(prs_at=now)
@@ -752,7 +797,7 @@ class Mirror:
         """Atomically replace just one provider's rows without touching the other inbox."""
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            previous = {r["id"]: dict(r) for r in self.db.execute("SELECT id, type, unread, updated_at, last_read_at FROM thread WHERE source=?", (source,))}
+            previous = {r["id"]: dict(r) for r in self.db.execute("SELECT id, type, unread, updated_at, last_read_at, comment_preview, comment_preview_updated_at FROM thread WHERE source=?", (source,))}
             self.db.execute("DELETE FROM thread WHERE source=?", (source,))
             if source == "Gitea":
                 # Gitea has no Done: an item marked Done here is left out until it changes there, and its
@@ -764,6 +809,9 @@ class Mirror:
                 rows = [row for row in rows if row.get("id") not in gone or gone[row["id"]] != row.get("updated_at")]
             for row in rows:
                 old = previous.get(row.get("id"))
+                if old and old.get("updated_at") == row.get("updated_at"):
+                    row = {**row, "comment_preview": old.get("comment_preview") or "",
+                           "comment_preview_updated_at": old.get("comment_preview_updated_at")}
                 if old and row.get("type") == "WorkflowRun" and old.get("unread") == 0 and old.get("updated_at") == row.get("updated_at"):
                     row = {**row, "unread": 0, "last_read_at": old.get("last_read_at")}
                 cols = ", ".join(row)
@@ -854,6 +902,39 @@ class Mirror:
         self.db.execute("UPDATE pr SET state='merged' WHERE key=?", (f"{repo}#{int(number)}",))
         return {"ok": True, "message": "Merged."}
 
+    def comment_details(self, repo: str, number: int, thread_id: Optional[str] = None) -> list[dict]:
+        """Read comments only for a PR known to this mirror or a known notification's exact PR subject."""
+        if not REPO_RE.fullmatch(repo or "") or not isinstance(number, int) or not 1 <= number <= 10_000_000:
+            raise GitHubError("Unknown pull request.")
+        known = self.pr_row(repo, number) is not None
+        issue_only = False
+        if thread_id:
+            row = self.db.execute("SELECT * FROM thread WHERE id=? AND source='GitHub'", (thread_id,)).fetchone()
+            url = (row["api_url"] or "") if row else ""
+            match = PR_API_RE.fullmatch(url)
+            issue_match = ISSUE_API_RE.fullmatch(url)
+            selected = match or issue_match
+            known = bool(selected and f"{selected.group(1)}/{selected.group(2)}" == repo and int(selected.group(3)) == number)
+            issue_only = bool(known and issue_match and not match)
+        if not known:
+            raise GitHubError("Unknown pull request or issue.")
+        endpoints = [(f"/repos/{repo}/issues/{number}/comments?per_page=100", "conversation")]
+        if not issue_only:
+            endpoints.extend([(f"/repos/{repo}/pulls/{number}/reviews?per_page=100", "review"),
+                              (f"/repos/{repo}/pulls/{number}/comments?per_page=100", "inline")])
+        out = []
+        for endpoint, kind in endpoints:
+            _, _, rows = self._call("GET", endpoint)
+            for item in rows if isinstance(rows, list) else []:
+                body = str(item.get("body") or "")
+                if not body.strip():
+                    continue
+                out.append({"kind": kind, "body": body, "created_at": item.get("created_at") or item.get("submitted_at"),
+                            "author": ((item.get("user") or {}).get("login") or "Unknown"), "url": item.get("html_url") or "",
+                            "path": item.get("path") or ""})
+        out.sort(key=lambda c: _ts(c.get("created_at")) or 0, reverse=True)
+        return out[:5]
+
     def threads(self, view: str = "unread", category: str = "all") -> list[dict]:
         """Inbox threads, newest first, each with its categories and (for a pull request) its state and CI."""
         prs = self.prs()
@@ -865,6 +946,7 @@ class Mirror:
                 continue
             d["unread"], d["private"] = bool(d["unread"]), bool(d["private"])
             d["pr_key"] = pr_key_of(d["api_url"])
+            d["comment_key"] = comment_key_of(d["api_url"])
             pr = prs.get(d["pr_key"]) or {}
             d["pr"] = {k: pr.get(k) for k in ("state", "ci", "review", "draft", "number", "repo", "author")} if pr else None
             if d["pr"]:
@@ -872,6 +954,9 @@ class Mirror:
                 d["pr"]["mine"] = bool(pr.get("mine"))
                 d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
             d["categories"] = categories(d, prs)
+            cached = (prs.get(d["pr_key"] or {}) or {}) if d["source"] == "GitHub" else {}
+            d["comment_preview"] = ([json.loads(d["comment_preview"])] if d.get("comment_preview") else
+                                     json.loads(cached.get("comments") or "[]")[:1])
             if category == "all" or category in d["categories"]:
                 out.append(d)
         return out

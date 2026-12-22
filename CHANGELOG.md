@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- GitHub inbox and waiting pull request rows show a batched latest-comment preview and can expand up to five recent issue, pull request, review, or inline comments. Expanded comments are loaded on demand through the profile-scoped backend, capped at 4,000 characters each, and never mark notifications read. Gitea rows are unchanged.
+
 ## 0.1.9
 
 - **Sidebar row and page title are now Advanced Git**, since the inbox can hold Gitea as well as GitHub. The plugin name, route and settings page are unchanged.

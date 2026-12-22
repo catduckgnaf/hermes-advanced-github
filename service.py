@@ -92,6 +92,20 @@ def read_all(repo: Optional[str] = None, mirror: Optional[core.Mirror] = None) -
             m.close()
 
 
+def comments(repo: str, number: int, thread: Optional[str] = None, mirror: Optional[core.Mirror] = None) -> dict:
+    """On-demand, read-only comments for a known pull request. Never changes notification read state."""
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        try:
+            return {"ok": True, "comments": m.comment_details(repo, number, thread)}
+        except core.GitHubError as exc:
+            return {"ok": False, "message": str(exc)}
+    finally:
+        if own:
+            m.close()
+
+
 LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
           "shared_mirror": "Share one mirror across profiles", "ignored_repositories": "Ignored repositories",
           "read_cleanup_max_age_days": "Auto-clear read items older than (days, 0 = off)",

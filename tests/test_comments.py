@@ -1,0 +1,74 @@
+"""Comment previews and on-demand comment reads."""
+import json
+
+import pytest
+
+from test_github import core, note, pr_node, service
+
+
+def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
+    node = pr_node("sample/app", 7, "Invented request")
+    node["comments"] = {"nodes": [{"body": "Conversation note", "createdAt": "2026-12-20T09:00:00Z",
+        "author": {"login": "reviewer-a"}, "url": "https://github.com/sample/app/pull/7#issuecomment-3"}]}
+    node["reviews"] = {"nodes": [{"body": "", "submittedAt": "2026-12-20T11:00:00Z", "author": {"login": "reviewer-b"},
+        "url": "https://github.com/sample/app/pull/7#pullrequestreview-5", "comments": {"nodes": [
+            {"body": "Inline note", "path": "src/sample.py", "createdAt": "2026-12-20T10:00:00Z",
+             "author": {"login": "reviewer-c"}, "url": "https://github.com/sample/app/pull/7#discussion_r4"}]}}]}
+    result = core.pr_row(node)
+    comments = json.loads(result["comments"])
+    assert [comment["kind"] for comment in comments] == ["inline", "conversation"]
+    assert comments[0]["path"] == "src/sample.py"
+    assert comments[0]["author"] == "reviewer-c"
+
+
+def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
+    _, mirror, _ = gh
+    row = core.pr_row(pr_node("sample/app", 7, "Invented request"))
+    mirror._replace("pr", [row])
+    calls = []
+    def get(method, endpoint, **kwargs):
+        calls.append(endpoint)
+        kind = "conversation" if "/issues/" in endpoint else "review" if "/reviews?" in endpoint else "inline"
+        date = {"conversation": "2026-12-20T09:00:00Z", "review": "2026-12-20T11:00:00Z", "inline": "2026-12-20T10:00:00Z"}[kind]
+        body = "Review summary" if kind == "review" else "Invented comment"
+        return 200, {}, [{"body": body, "created_at": date, "submitted_at": date, "user": {"login": "reviewer-a"},
+                          "path": "src/sample.py" if kind == "inline" else "", "html_url": "https://github.com/sample/app/pull/7"}]
+    monkeypatch.setattr(mirror, "_call", get)
+    result = mirror.comment_details("sample/app", 7)
+    assert [comment["kind"] for comment in result] == ["review", "inline", "conversation"]
+    assert calls == ["/repos/sample/app/issues/7/comments?per_page=100",
+                     "/repos/sample/app/pulls/7/reviews?per_page=100",
+                     "/repos/sample/app/pulls/7/comments?per_page=100"]
+
+
+def test_unknown_thread_is_rejected_without_a_github_request(gh):
+    _, mirror, _ = gh
+    with pytest.raises(core.GitHubError, match="Unknown"):
+        mirror.comment_details("sample/app", 7, thread_id="not-in-store")
+
+
+def test_issue_thread_must_match_known_notification_and_does_not_mark_read(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror._replace_source("GitHub", [core.thread_row(note(12, "sample/app", "Issue", "Invented issue"))])
+    calls = []
+    def get(method, endpoint, **kwargs):
+        calls.append((method, endpoint))
+        return 200, {}, []
+    monkeypatch.setattr(mirror, "_call", get)
+    assert mirror.comment_details("sample/app", 1, thread_id="12") == []
+    assert calls == [("GET", "/repos/sample/app/issues/1/comments?per_page=100")]
+    assert mirror.db.execute("SELECT unread FROM thread WHERE id='12'").fetchone()[0] == 1
+
+
+def test_comment_api_errors_are_returned_without_read_side_effects(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror._replace("pr", [core.pr_row(pr_node("sample/app", 7, "Invented request"))])
+    def fail(*args, **kwargs):
+        raise core.GitHubError("GitHub rate limit exceeded")
+    monkeypatch.setattr(mirror, "_call", fail)
+    result = service.comments("sample/app", 7, mirror=mirror)
+    assert result == {"ok": False, "message": "GitHub rate limit exceeded"}
+
+
+def test_gitea_subject_url_is_not_accepted_as_a_github_comment_thread():
+    assert core.comment_key_of("https://gitea.example.test/api/v1/repos/sample/app/issues/7") == ""
