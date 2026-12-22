@@ -3,7 +3,7 @@
   "label": "Advanced GitHub",
   "description": "Your GitHub notifications and pull requests. The page lives in the Desktop app; the web dashboard only mounts the backend.",
   "icon": "Github",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "tab": { "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"

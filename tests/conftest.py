@@ -27,3 +27,9 @@ class _RootIsNotATestPackage:
 def pytest_configure(config):
     if not config.pluginmanager.has_plugin("advanced-github-root"):
         config.pluginmanager.register(_RootIsNotATestPackage(), "advanced-github-root")
+
+
+@pytest.fixture(autouse=True)
+def _no_gitea_account_lookup(monkeypatch):
+    """Tests never ask a real Gitea who the token belongs to; one that cares sets its own answer."""
+    monkeypatch.setattr(sys.modules[PACKAGE].core.gitea, "login", lambda api, token, fetch_json=None: "")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- **Sidebar row and page title are now Advanced Git**, since the inbox can hold Gitea as well as GitHub. The plugin name, route and settings page are unchanged.
+- **Which service, which account.** The page header names each service the inbox reads and the account its token belongs to (`GitHub @login, Gitea @login on <host>`). The Gitea account comes from one read-only `GET /user` on the configured API URL. With both sources on, every row carries its source badge.
+- **Fix: Mark all read now includes Gitea.** It used to mark GitHub only, so unread Gitea notifications and Actions runs stayed unread. Gitea notifications are marked read there one thread at a time (an ignored repository keeps its state); Actions runs are marked read in this inbox.
+- **Fix: Done works on Gitea items.** The button was GitHub only, so a Gitea item could never be cleared. Gitea has no Done of its own, so Done marks a notification read on Gitea and removes the item from this inbox until it changes there; an Actions run is removed from this inbox only. Unsubscribe stays GitHub only.
+
 ## 0.1.8
 
 - Optional, profile-scoped source for a self-hosted Gitea. When configured, the inbox includes Gitea notification threads and completed Actions runs in the same categories, with source badges and links to the Gitea web UI. GitHub remains the only configured source by default; notification threads can be marked read on Gitea, while Actions runs are read in this inbox only.
