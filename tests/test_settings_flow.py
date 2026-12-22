@@ -100,6 +100,22 @@ out.standaloneEdit = { present: !!editBtn, backPresent: !!button(standalone, 'Ba
 out.badgesNumericDraft = __t.PrBadges({ pr: { state: 'open', draft: 0, ci: 'success', review: '' } })
   .filter(x => x !== false && x !== null && x !== undefined)
   .map(x => (typeof x === 'object' ? x.props?.children : x))
+
+// ---- comment panel: preview and expanded limits are independent, and a failed load is retried ---------------
+const cs = []; let ci = 0
+globalThis.__hooks = { useState: init => { const i = ci++; if (!(i in cs)) cs[i] = init; return [cs[i], v => { cs[i] = v }] } }
+const long = 'x'.repeat(5000)
+let answer = { ok: false, message: 'GitHub said no' }, loads = 0
+const cctx = mkctx({ rest: () => { loads++; return Promise.resolve(answer) } })
+const panel = () => { ci = 0; return __t.CommentPanel({ ctx: cctx, repo: 'sample/app', number: 7, preview: { author: 'reviewer-a', body: long } }) }
+const count = (tree, cls) => find(tree, n => n.props?.className === cls).map(n => (String(n.props.children).match(/x+/) || [''])[0].length)
+const toggle = async () => { await find(panel(), n => 'aria-expanded' in (n.props || {}))[0].props.onClick() }
+out.panelClosed = count(panel(), 'agh-comment-preview')
+await toggle(); out.panelError = find(panel(), n => n.props?.className === 'agh-note').map(n => n.props.children)
+await toggle(); answer = { ok: true, comments: [{ kind: 'review', author: 'reviewer-a', body: long, url: '' }] }
+await toggle(); out.panelOpen = { preview: count(panel(), 'agh-comment-preview'), body: count(panel(), 'agh-comment-body'),
+  cut: String(find(panel(), n => n.props?.className === 'agh-comment-body')[0]?.props.children).endsWith(' [cut]'), loads }
+await toggle(); await toggle(); out.panelLoadsAfterReopen = loads
 console.log(JSON.stringify(out))
 """
 
@@ -131,7 +147,7 @@ def _run(tmp_path):
     source = (SRC.replace("'@hermes/plugin-sdk'", "'./sdk.mjs'").replace("from 'react'", "from './react.mjs'")
               .replace("'react/jsx-runtime'", "'./jsx.mjs'"))
     source += ("\nimport * as __sdk from './sdk.mjs'\nexport const __t = { readSettings, settingsDirty, saveSettings, inboxState, suppressedByInbox, "
-               "popupFor, PrBadges, SettingsForm, Button: __sdk.Button, SegmentedControl: __sdk.SegmentedControl, ConfirmDialog: __sdk.ConfirmDialog }\n")
+               "popupFor, PrBadges, CommentPanel, SettingsForm, Button: __sdk.Button, SegmentedControl: __sdk.SegmentedControl, ConfirmDialog: __sdk.ConfirmDialog }\n")
     (tmp_path / "plugin.mjs").write_text("globalThis.document = { createElement: () => ({ remove() {} }), head: { append() {} } }\n" + source)
     (tmp_path / "run.mjs").write_text(HARNESS)
     done = subprocess.run(["node", "run.mjs"], cwd=tmp_path, text=True, capture_output=True, timeout=60)
@@ -225,3 +241,11 @@ def test_token_and_profile_settings_are_not_edited_in_the_form():
 def test_standalone_settings_page_links_to_hermes_plugin_form_and_pr_badges_ignore_numeric_zero(run):
     assert run["standaloneEdit"] == {"present": True, "backPresent": False, "navigated": ["/settings?plugin=advanced-github"]}
     assert run["badgesNumericDraft"] == ["CI passing"]
+
+
+@needs_node
+def test_comment_preview_stays_short_when_expanded_and_errors_are_retried(run):
+    assert run["panelClosed"] == [280]
+    assert run["panelError"] == ["GitHub said no"]
+    assert run["panelOpen"] == {"preview": [280], "body": [4000], "cut": True, "loads": 2}
+    assert run["panelLoadsAfterReopen"] == 2  # a good answer is kept
