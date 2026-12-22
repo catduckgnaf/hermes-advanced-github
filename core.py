@@ -35,6 +35,8 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
+PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest preview
+PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
 SCHEMA_VERSION = "6"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -89,12 +91,12 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 """
 
-PR_FIELDS = """fragment P on PullRequest { number title url state isDraft reviewDecision updatedAt
-  author { login } repository { nameWithOwner }
-  comments(last: 1) { nodes { body createdAt author { login } url } }
-  reviews(last: 1) { nodes { body submittedAt author { login } url } }
-  reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { comments(last: 1) { nodes { body path createdAt author { login } url } } } }
-  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
+PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft reviewDecision updatedAt
+  author {{ login }} repository {{ nameWithOwner }}
+  comments(last: 1) {{ nodes {{ body createdAt author {{ login }} url }} }}
+  reviews(last: {PREVIEW_REVIEW_LIMIT}) {{ nodes {{ body submittedAt author {{ login }} url }} }}
+  reviewThreads(first: {PREVIEW_THREAD_LIMIT}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ comments(last: 1) {{ nodes {{ body path createdAt author {{ login }} url }} }} }} }}
+  commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }}"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
   state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision author { login }

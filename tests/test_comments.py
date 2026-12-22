@@ -10,8 +10,12 @@ def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
     node = pr_node("sample/app", 7, "Invented request")
     node["comments"] = {"nodes": [{"body": "Conversation note", "createdAt": "2026-12-20T09:00:00Z",
         "author": {"login": "reviewer-a"}, "url": "https://github.com/sample/app/pull/7#issuecomment-3"}]}
-    node["reviews"] = {"nodes": [{"body": "", "submittedAt": "2026-12-20T11:00:00Z", "author": {"login": "reviewer-b"},
-        "url": "https://github.com/sample/app/pull/7#pullrequestreview-5"}]}
+    node["reviews"] = {"nodes": [
+        {"body": "Earlier non-empty review summary", "submittedAt": "2026-12-20T10:30:00Z",
+         "author": {"login": "reviewer-d"}, "url": "https://github.com/sample/app/pull/7#pullrequestreview-4"},
+        {"body": "", "submittedAt": "2026-12-20T11:00:00Z", "author": {"login": "reviewer-b"},
+         "url": "https://github.com/sample/app/pull/7#pullrequestreview-5"},
+    ]}
     # This thread belongs to an earlier review, but its comment is newer than the
     # latest review summary and must still be eligible for the preview.
     node["reviewThreads"] = {"nodes": [{"comments": {"nodes": [
@@ -19,9 +23,13 @@ def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
          "author": {"login": "reviewer-c"}, "url": "https://github.com/sample/app/pull/7#discussion_r4"}]}}]}
     result = core.pr_row(node)
     comments = json.loads(result["comments"])
-    assert [comment["kind"] for comment in comments] == ["inline", "conversation"]
+    assert [comment["kind"] for comment in comments] == ["inline", "review", "conversation"]
     assert comments[0]["path"] == "src/sample.py"
     assert comments[0]["author"] == "reviewer-c"
+    assert comments[1]["body"] == "Earlier non-empty review summary"
+    assert "reviewThreads(first: 10)" in core.PR_FIELDS
+    assert "reviewThreads(first: 100)" not in core.PR_FIELDS
+    assert "reviews(last: 10)" in core.PR_FIELDS
 
 
 def test_pr_preview_paginates_past_100_threads_for_recent_reply():
