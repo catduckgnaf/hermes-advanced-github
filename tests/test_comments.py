@@ -71,11 +71,16 @@ def test_pr_comment_cache_is_refreshed_when_its_validity_marker_is_missing(gh, m
     assert cached["comments_updated_at"] == cached["updated_at"]
     assert len(calls) == 1
 
-    def no_refetch(query, variables):
-        raise AssertionError("unchanged PR comments should reuse their valid cache")
+    def unchanged_graphql(query, variables):
+        calls.append(query)
+        node_without_comment_data = {**node, "comments": {"nodes": []}}
+        return {"mine": {"nodes": [node_without_comment_data]}}
 
-    monkeypatch.setattr(mirror, "_graphql", no_refetch)
+    monkeypatch.setattr(mirror, "_graphql", unchanged_graphql)
     mirror._poll_prs(2)
+    cached = mirror.pr_row("sample/app", 7)
+    assert json.loads(cached["comments"])[0]["body"] == "Fresh cached comment"
+    assert len(calls) == 2
 
 
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
