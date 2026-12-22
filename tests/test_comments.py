@@ -191,3 +191,45 @@ def test_comment_api_errors_are_returned_without_read_side_effects(gh, monkeypat
 
 def test_gitea_subject_url_is_not_accepted_as_a_github_comment_thread():
     assert core.comment_key_of("https://gitea.example.test/api/v1/repos/sample/app/issues/7") == ""
+
+
+def test_issue_preview_query_names_the_repository_and_is_cached(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror._replace_source("GitHub", [core.thread_row(note(12, "sample/app", "Issue", "Invented issue"))])
+    calls = []
+
+    def graphql(query, variables):
+        if "issue(number" not in query:
+            return {}
+        calls.append((query, variables))
+        return {"i0": {"issue": {"comments": {"nodes": [{"body": "y" * 5000, "createdAt": "2026-12-20T12:00:00Z",
+            "author": {"login": "reviewer-a"}, "url": "https://github.com/sample/app/issues/1#issuecomment-1"}]}}}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    mirror._poll_prs(2)
+    assert len(calls) == 1
+    query, variables = calls[0]
+    assert "$io0: String!, $in0: String!, $ip0: Int!" in query and "repository(owner: $io0, name: $in0)" in query
+    assert variables == {"io0": "sample", "in0": "app", "ip0": 1}
+    preview = mirror.threads("all")[0]["comment_preview"][0]
+    assert preview["author"] == "reviewer-a" and len(preview["body"]) == core.PREVIEW_BODY_CHARS
+
+
+def test_failed_preview_lookups_never_block_the_pull_request_refresh(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror._replace_source("GitHub", [core.thread_row(note(12, "sample/app", "Issue", "Invented issue"))])
+    node = pr_node("sample/app", 7, "Invented request")
+    node["reviewThreads"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "next"}}
+
+    def graphql(query, variables):
+        if "issue(number" in query or "$after" in query:
+            raise core.GitHubError("simulated failure")
+        return {"mine": {"nodes": [node]}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(5)
+    row = mirror.pr_row("sample/app", 7)
+    assert row["title"] == "Invented request" and row["comments_updated_at"] == 0  # retried next refresh
+    marker = mirror.db.execute("SELECT comment_preview_updated_at FROM thread WHERE id='12'").fetchone()[0]
+    assert marker is None

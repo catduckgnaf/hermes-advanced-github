@@ -37,6 +37,7 @@ PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
 PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest preview
 PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
+PREVIEW_BODY_CHARS = 400  # stored per preview; the page shows 280 and needs to know when it cut
 DETAIL_COMMENT_LIMIT = 5  # comments returned for one expanded row
 SCHEMA_VERSION = "6"
 THREAD_RE = re.compile(r"^\d{1,20}$")
@@ -486,11 +487,11 @@ def pr_row(node: dict) -> Optional[dict]:
     comments = []
     for item in ((node.get("comments") or {}).get("nodes") or []):
         if item and str(item.get("body") or "").strip():
-            comments.append({"kind": "conversation", "body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
+            comments.append({"kind": "conversation", "body": str(item.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": item.get("createdAt"),
                              "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""})
     for review in ((node.get("reviews") or {}).get("nodes") or []):
         if review and str(review.get("body") or "").strip():
-            comments.append({"kind": "review", "body": str(review.get("body") or ""), "created_at": review.get("submittedAt"),
+            comments.append({"kind": "review", "body": str(review.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": review.get("submittedAt"),
                              "author": ((review.get("author") or {}).get("login") or "Unknown"), "url": review.get("url") or ""})
     # Review threads span every review, unlike reviews(last: 1). Use the newest
     # comment in each thread so an older review's recent reply can be previewed.
@@ -498,7 +499,7 @@ def pr_row(node: dict) -> Optional[dict]:
         items = ((thread or {}).get("comments") or {}).get("nodes") or []
         item = items[-1] if items else None
         if item and str(item.get("body") or "").strip():
-            comments.append({"kind": "inline", "body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
+            comments.append({"kind": "inline", "body": str(item.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": item.get("createdAt"),
                              "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or "",
                              "path": item.get("path") or ""})
     comments.sort(key=lambda c: _ts(c.get("created_at")) or 0, reverse=True)
@@ -773,6 +774,7 @@ class Mirror:
                     row["comments_updated_at"] = old["comments_updated_at"]
                     completed[key] = row
                 return row
+            incomplete = False
             initial = node.get("reviewThreads") or {}
             page_info = initial.get("pageInfo") or {}
             if page_info.get("hasNextPage") and page_info.get("endCursor"):
@@ -790,9 +792,14 @@ class Mirror:
                     data = self._graphql(query, {"o": owner, "n": name, "p": number, "after": cursor})
                     return (((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {})
 
-                complete_review_threads(node, fetch_page)
+                try:
+                    complete_review_threads(node, fetch_page)
+                except GitHubError:
+                    incomplete = True  # keep the pull request itself; its preview is retried next refresh
             row = pr_row(node)
             if row:
+                if incomplete:
+                    row["comments_updated_at"] = 0
                 completed[key] = row
             return row
 
@@ -820,30 +827,39 @@ class Mirror:
                     row = prepare_pr(node)
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
-        issue_rows = []
-        for row in self.db.execute("SELECT id, repo, api_url, updated_at FROM thread WHERE source='GitHub' AND type='Issue' AND (comment_preview_updated_at IS NULL OR comment_preview_updated_at != updated_at)"):
-            match = ISSUE_API_RE.fullmatch(row["api_url"] or "")
-            if match:
-                issue_rows.append((row["id"], row["repo"], int(match.group(3)), row["updated_at"]))
-        for start in range(0, len(issue_rows), PR_BATCH):
-            batch = issue_rows[start:start + PR_BATCH]
-            declarations, fields, variables = [], [], {}
-            for i, (_, repo, number, _) in enumerate(batch):
-                owner, name = repo.split("/", 1)
-                declarations.append(f"$io{i}: String!, $ip{i}: Int!")
-                fields.append(f"i{i}: repository(owner: $io{i}, name: $ip{i}) {{ issue(number: $ip{i}) {{ comments(last: 1) {{ nodes {{ body createdAt author {{ login }} url }} }} }} }}")
-                variables.update({f"io{i}": owner, f"ip{i}": number})
-            data = self._graphql(f"query({', '.join(declarations)}) {{ {' '.join(fields)} }}", variables)
-            for i, (thread_id, _, _, updated_at) in enumerate(batch):
-                nodes = (((data.get(f"i{i}") or {}).get("issue") or {}).get("comments") or {}).get("nodes") or []
-                item = nodes[-1] if nodes else {}
-                preview = {"body": str(item.get("body") or ""), "created_at": item.get("createdAt"),
-                           "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""}
-                self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
-                                (json.dumps(preview) if preview["body"].strip() else "", updated_at, thread_id))
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
         self._replace("pr", rows)
         self.set_meta(prs_at=now)
+        try:
+            self._poll_issue_previews()
+        except GitHubError:
+            pass  # optional text: never fails the refresh, and unmarked rows are retried next time
+
+    def _poll_issue_previews(self) -> None:
+        """Latest comment for issue notifications whose stored preview is missing or older than the thread."""
+        stale = []
+        for row in self.db.execute("SELECT id, api_url, updated_at FROM thread WHERE source='GitHub' AND type='Issue' "
+                                   "AND (comment_preview_updated_at IS NULL OR comment_preview_updated_at != updated_at)"):
+            match = ISSUE_API_RE.fullmatch(row["api_url"] or "")
+            if match:
+                stale.append((row["id"], match.group(1), match.group(2), int(match.group(3)), row["updated_at"]))
+        for start in range(0, len(stale), PR_BATCH):
+            batch = stale[start:start + PR_BATCH]
+            decl, parts, variables = [], [], {}
+            for i, (_, owner, name, number, _) in enumerate(batch):
+                decl.append(f"$io{i}: String!, $in{i}: String!, $ip{i}: Int!")
+                parts.append(f"i{i}: repository(owner: $io{i}, name: $in{i}) {{ issue(number: $ip{i}) {{ "
+                             "comments(last: 1) { nodes { body createdAt author { login } url } } } }")
+                variables.update({f"io{i}": owner, f"in{i}": name, f"ip{i}": number})
+            data = self._graphql(f"query({', '.join(decl)}) {{ {' '.join(parts)} }}", variables)
+            for i, (thread_id, _, _, _, updated_at) in enumerate(batch):
+                nodes = (((data.get(f"i{i}") or {}).get("issue") or {}).get("comments") or {}).get("nodes") or []
+                item = (nodes[-1] if nodes else None) or {}
+                body = str(item.get("body") or "").strip()[:PREVIEW_BODY_CHARS]
+                preview = {"kind": "conversation", "body": body, "created_at": item.get("createdAt"),
+                           "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""}
+                self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
+                                (json.dumps(preview) if body else "", updated_at, thread_id))
 
     def _replace(self, table: str, rows: list[dict]) -> None:
         self.db.execute("BEGIN IMMEDIATE")

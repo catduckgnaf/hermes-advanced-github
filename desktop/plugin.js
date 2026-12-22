@@ -102,7 +102,7 @@ function PrBadges({ pr }) {
   ]
 }
 
-function CommentPanel({ ctx, repo, number, thread, preview, updated }) {
+function CommentPanel({ ctx, repo, number, thread, preview }) {
   const [expanded, setExpanded] = useState(false)
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState(null)
@@ -110,7 +110,7 @@ function CommentPanel({ ctx, repo, number, thread, preview, updated }) {
     e?.stopPropagation?.()
     if (expanded) { setExpanded(false); return }
     setExpanded(true)
-    if (result) return
+    if (result && !result.error) return // an error is retried on the next expand
     setLoading(true)
     try {
       const q = new URLSearchParams({ repo, number: String(number), ...(thread ? { thread } : {}) })
@@ -120,21 +120,17 @@ function CommentPanel({ ctx, repo, number, thread, preview, updated }) {
     finally { setLoading(false) }
   }
   const rows = (result?.comments || []).slice(0, COMMENT_COUNT)
-  const display = comment => {
-    const cut = comment.body.length > (expanded ? COMMENT_BODY_CHARS : COMMENT_PREVIEW_CHARS)
-    const text = cut ? comment.body.slice(0, expanded ? COMMENT_BODY_CHARS : COMMENT_PREVIEW_CHARS).trimEnd() : comment.body
-    return `${text}${cut ? (expanded ? ' [cut]' : '…') : ''}`
-  }
+  const clip = (body, limit, mark) => body.length > limit ? `${body.slice(0, limit).trimEnd()}${mark}` : body
   return jsxs('div', { className: 'agh-comments', onClick: e => e.stopPropagation(), children: [
     preview && jsx('div', { className: 'agh-comment-preview', children:
-      `${preview.author || 'Unknown'} · ${preview.created_at ? relativeTime(Date.parse(preview.created_at)) : 'recently'} · ${display(preview)}` }),
+      `${preview.author || 'Unknown'} · ${preview.created_at ? relativeTime(Date.parse(preview.created_at)) : 'recently'} · ${clip(preview.body, COMMENT_PREVIEW_CHARS, '…')}` }),
     jsx(Button, { size: 'sm', variant: 'ghost', onClick: load, 'aria-expanded': expanded, children: expanded ? 'Collapse comments' : 'Expand comments' }),
     expanded && (loading ? jsx('div', { role: 'status', className: 'agh-note', children: 'Loading comments…' })
       : result?.error ? jsx('div', { role: 'status', className: 'agh-note', children: result.error })
-      : !rows.length ? jsx('div', { role: 'status', className: 'agh-note', children: 'No comments available, or this pull request is deleted or inaccessible.' })
+      : !rows.length ? jsx('div', { role: 'status', className: 'agh-note', children: 'No comments to show.' })
       : jsx('div', { className: 'agh-comment-list', children: rows.map((comment, i) => jsxs('div', { className: 'agh-comment', children: [
         jsx('div', { className: 'agh-meta', children: `${comment.author || 'Unknown'} · ${comment.kind}${comment.path ? ` · ${comment.path}` : ''}` }),
-        jsx('div', { className: 'agh-comment-body', children: display(comment) }),
+        jsx('div', { className: 'agh-comment-body', children: clip(comment.body, COMMENT_BODY_CHARS, ' [cut]') }),
         comment.url && jsx(Button, { size: 'sm', variant: 'ghost', onClick: e => { e.stopPropagation(); open(ctx, comment.url) }, children: 'Open on GitHub' })
       ] }, `${comment.url || i}`)) }))
   ] })
