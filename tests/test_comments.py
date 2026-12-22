@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tests.test_github import core, note, pr_node, service
+from tests.test_github import core, gh, note, pr_node, service
 
 
 def test_pr_preview_orders_comment_kinds_and_skips_empty_reviews():
@@ -81,7 +81,7 @@ def test_issue_thread_must_match_known_notification_and_does_not_mark_read(gh, m
         return 200, {}, []
     monkeypatch.setattr(mirror, "_call", get)
     assert mirror.comment_details("sample/app", 1, thread_id="12") == []
-    assert calls == [("GET", "/repos/sample/app/issues/1/comments?per_page=100")]
+    assert calls == [("GET", "/repos/sample/app/issues/1/comments?per_page=100&page=1")]
     assert mirror.db.execute("SELECT unread FROM thread WHERE id='12'").fetchone()[0] == 1
 
 

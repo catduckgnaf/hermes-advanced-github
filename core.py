@@ -961,7 +961,7 @@ class Mirror:
                 d["pr"]["mine"] = bool(pr.get("mine"))
                 d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
             d["categories"] = categories(d, prs)
-            cached = (prs.get(d["pr_key"] or {}) or {}) if d["source"] == "GitHub" else {}
+            cached = (prs.get(d["pr_key"] or "") or {}) if d["source"] == "GitHub" else {}
             d["comment_preview"] = ([json.loads(d["comment_preview"])] if d.get("comment_preview") else
                                      json.loads(cached.get("comments") or "[]")[:1])
             if category == "all" or category in d["categories"]:
