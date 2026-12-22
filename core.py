@@ -639,13 +639,16 @@ class Mirror:
             api_url = str(self.conf.get("gitea_api_url") or "").strip()
             web_url = str(self.conf.get("gitea_web_url") or "").strip()
             if api_url and web_url and self.gitea_token:
+                mark = credential_mark(api_url, self.gitea_token)
+                if self.meta("gitea_login_for") != mark:
+                    # First poll, or the URL or token changed. Forget the cached account before anything can
+                    # fail, so a poll that errors never leaves the previous token's account on the page.
+                    self.set_meta(gitea_login="", gitea_login_for="")
                 try:
                     rows = gitea.poll(api_url, web_url, self.gitea_token)
                     self._replace_source("Gitea", rows)
                     self.set_meta(gitea_error="")
-                    mark = credential_mark(api_url, self.gitea_token)
-                    if self.meta("gitea_login_for") != mark:  # first poll, or the URL or token changed
-                        self.set_meta(gitea_login="")  # never show the previous token's account
+                    if self.meta("gitea_login_for") != mark:
                         try:  # shown on the page only; a failure here never fails the poll
                             self.set_meta(gitea_login=gitea.login(api_url, self.gitea_token), gitea_login_for=mark)
                         except gitea.GiteaError:

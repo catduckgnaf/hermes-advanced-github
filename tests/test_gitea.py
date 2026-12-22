@@ -307,3 +307,19 @@ def test_a_changed_github_token_looks_the_account_up_again(tmp_path, monkeypatch
         assert mirror.status()["login"] == "second"
     finally:
         mirror.close()
+
+
+def test_a_failed_poll_after_a_token_change_does_not_keep_the_old_account(tmp_path, monkeypatch):
+    mirror = _gitea_mirror(tmp_path, monkeypatch, _gitea_rows(), login="first")
+    try:
+        mirror.poll(force=True)
+        assert mirror.status()["sources"][1]["account"] == "first"
+        def refuse(api, web, token):
+            raise adapter.GiteaError("Gitea request failed: HTTP 401")
+        monkeypatch.setattr(adapter, "poll", refuse)
+        mirror.gitea_token = "replaced-token"
+        mirror.poll(force=True)
+        assert mirror.status()["sources"][1]["account"] is None
+        assert "401" in mirror.status()["error"]
+    finally:
+        mirror.close()
