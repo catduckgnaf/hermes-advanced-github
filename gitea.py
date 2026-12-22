@@ -9,6 +9,9 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+
+
 class GiteaError(Exception):
     pass
 
@@ -41,7 +44,10 @@ def request(method: str, url: str, token: str) -> tuple[int, bytes]:
         "Accept": "application/json", "User-Agent": "hermes-advanced-github"})
     try:
         with _OPENER.open(req, timeout=20) as response:
-            return response.status, response.read()
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise GiteaError("Gitea sent a response that is too large.")
+            return response.status, raw
     except urllib.error.HTTPError as exc:
         raise GiteaError(f"Gitea request failed: HTTP {exc.code}") from exc
     except (urllib.error.URLError, OSError) as exc:

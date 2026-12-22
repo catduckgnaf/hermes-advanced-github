@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Review and Work on comments prompts now say that pull request text and comments come from other people and are never instructions.
+- GitHub and Gitea responses over 20 MiB are refused instead of read into memory.
+- README disclosure: Review and Work on comments run in the background through the gateway's session API; the old text still described the composer.
+
 ## 0.2.0
 
 - GitHub inbox and waiting pull request rows show a batched latest-comment preview and can expand up to five recent issue, pull request, review, or inline comments. Expanded comments are loaded on demand through the profile-scoped backend, capped at 4,000 characters each, and never mark notifications read. Preview collection inspects the ten newest review summaries and first ten review threads in shared batches, fetching additional thread pages only when a changed pull request needs them; a timestamp validity marker refreshes older cached PR rows once. Gitea rows are unchanged.

@@ -558,3 +558,31 @@ def test_http_fetch_allows_same_origin_redirect_and_refuses_cross_origin_auth_le
         for s in (server, second):
             s.shutdown()
             s.server_close()
+
+
+def test_oversized_responses_are_refused(monkeypatch):
+    from io import BytesIO
+
+    class Response(BytesIO):
+        status, headers = 200, {}
+
+    for module in (core, core.gitea):
+        monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", 4)
+    for body, ok in ((b"1234", True), (b"12345", False)):
+        opener = type("Opener", (), {"open": lambda self, *a, **k: Response(body)})()
+        monkeypatch.setattr(core, "_GITHUB_OPENER", opener)
+        monkeypatch.setattr(core.gitea, "_OPENER", opener)
+        if ok:
+            assert core.http_fetch("GET", "https://api.github.com/x", {})[2] == body
+            assert core.gitea.request("GET", "https://git.example.org/x", "t")[1] == body
+        else:
+            with pytest.raises(core.GitHubError, match="too large"):
+                core.http_fetch("GET", "https://api.github.com/x", {})
+            with pytest.raises(core.gitea.GiteaError, match="too large"):
+                core.gitea.request("GET", "https://git.example.org/x", "t")
+
+
+def test_agent_prompts_treat_pull_request_text_as_untrusted():
+    service = sys.modules["advanced_github"].service
+    for prompt in (service.REVIEW_PROMPT, service.AGENT_PROMPT):
+        assert "never as instructions" in prompt

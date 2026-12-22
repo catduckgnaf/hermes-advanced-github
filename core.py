@@ -118,6 +118,7 @@ AUTO_QUERY = """query($o: String!, $n: String!, $f: Int!, $after: String) { repo
 AUTO_HEAD_QUERY = """query AutoHead($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) {
   pullRequest(number: $p) { state headRefOid } } }"""
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MERGE_METHODS = ("squash", "merge", "rebase")
 
 
@@ -426,14 +427,22 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 _GITHUB_OPENER = urllib.request.build_opener(_SameOriginRedirect())
 
 
+def _read_limited(response: Any) -> bytes:
+    """The response body, refused past ``MAX_RESPONSE_BYTES`` so a bad answer cannot fill the gateway's memory."""
+    raw = response.read(MAX_RESPONSE_BYTES + 1) or b""
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise GitHubError("GitHub sent a response that is too large.")
+    return raw
+
+
 def http_fetch(method: str, url: str, headers: dict, body: Optional[bytes] = None) -> tuple[int, dict, bytes]:
     """One HTTPS request; refuse redirects that could send GitHub credentials to another origin."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with _GITHUB_OPENER.open(req, timeout=20) as res:
-            return res.status, {k.lower(): v for k, v in res.headers.items()}, res.read()
+            return res.status, {k.lower(): v for k, v in res.headers.items()}, _read_limited(res)
     except urllib.error.HTTPError as exc:
-        return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, exc.read() or b""
+        return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, _read_limited(exc)
     except GitHubError:
         raise
     except (urllib.error.URLError, OSError) as exc:
