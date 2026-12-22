@@ -126,12 +126,38 @@ def test_expanded_comments_read_latest_page_when_paginated(gh, monkeypatch):
     monkeypatch.setattr(mirror, "_call", get)
     comments = mirror.comment_details("sample/app", 7)
     assert comments[0]["body"] == "Newest invented comment"
-    assert [endpoint.rsplit("page=", 1)[-1] for endpoint in calls] == ["1", "3", "1", "3", "1", "3"]
+    assert [endpoint.rsplit("page=", 1)[-1] for endpoint in calls] == ["1", "3", "2"] * 3
     assert [endpoint.split("?", 1)[0] for endpoint in calls] == [
-        "/repos/sample/app/issues/7/comments", "/repos/sample/app/issues/7/comments",
-        "/repos/sample/app/pulls/7/reviews", "/repos/sample/app/pulls/7/reviews",
-        "/repos/sample/app/pulls/7/comments", "/repos/sample/app/pulls/7/comments",
+        *["/repos/sample/app/issues/7/comments"] * 3,
+        *["/repos/sample/app/pulls/7/reviews"] * 3,
+        *["/repos/sample/app/pulls/7/comments"] * 3,
     ]
+    assert all("?per_page=100&page=" in endpoint for endpoint in calls)
+
+
+def test_expanded_reviews_step_back_past_empty_pages_and_stop_when_full(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror._replace("pr", [core.pr_row(pr_node("sample/app", 7, "Invented request"))])
+    calls = []
+
+    def review(body, minute):
+        return {"body": body, "submitted_at": f"2026-12-20T12:{minute:02d}:00Z", "user": {"login": "reviewer-a"},
+                "html_url": "https://github.com/sample/app/pull/7"}
+
+    def get(method, endpoint, **kwargs):
+        if "/reviews?" not in endpoint:
+            return 200, {}, []
+        page = int(endpoint.rsplit("page=", 1)[-1])
+        calls.append(page)
+        link = '<https://api.github.com/repos/sample/app/pulls/7/reviews?per_page=100&page=4>; rel="last"'
+        pages = {1: [review("Too old", 1)], 2: [review("Not needed", 2)],
+                 3: [review(f"Summary {i}", 10 + i) for i in range(6)], 4: [review("", 50), review("  ", 51)]}
+        return 200, {"Link": link}, pages[page]
+
+    monkeypatch.setattr(mirror, "_call", get)
+    comments = mirror.comment_details("sample/app", 7)
+    assert [comment["body"] for comment in comments] == [f"Summary {i}" for i in (5, 4, 3, 2, 1)]
+    assert calls == [1, 4, 3]
 
 
 def test_unknown_thread_is_rejected_without_a_github_request(gh):

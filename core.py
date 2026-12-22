@@ -37,6 +37,7 @@ PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
 PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest preview
 PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
+DETAIL_COMMENT_LIMIT = 5  # comments returned for one expanded row
 SCHEMA_VERSION = "6"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -981,29 +982,32 @@ class Mirror:
             issue_only = bool(known and issue_match and not match)
         if not known:
             raise GitHubError("Unknown pull request or issue.")
-        endpoints = [(f"/repos/{repo}/issues/{number}/comments?per_page=100&page=1", "conversation")]
+        endpoints = [(f"/repos/{repo}/issues/{number}/comments", "conversation")]
         if not issue_only:
-            endpoints.extend([(f"/repos/{repo}/pulls/{number}/reviews?per_page=100&page=1", "review"),
-                              (f"/repos/{repo}/pulls/{number}/comments?per_page=100&page=1", "inline")])
+            endpoints.extend([(f"/repos/{repo}/pulls/{number}/reviews", "review"),
+                              (f"/repos/{repo}/pulls/{number}/comments", "inline")])
         out = []
         for endpoint, kind in endpoints:
-            _, headers, rows = self._call("GET", endpoint)
-            # GitHub orders these collections oldest first. When paginated, read the last page
-            # instead of walking every page; it contains the newest comments we need to display.
+            _, headers, first = self._call("GET", f"{endpoint}?per_page=100&page=1")
+            # GitHub orders these collections oldest first. Start at the last page and step back only while
+            # this kind has fewer non-empty comments than the panel shows (a last page can be short or hold
+            # only empty review summaries).
             links = next((value for key, value in (headers or {}).items() if str(key).lower() == "link"), "")
             last = re.search(r"<[^>]*[?&]page=(\d+)[^>]*>;\s*rel=\"last\"", str(links))
-            if last and int(last.group(1)) > 1:
-                endpoint = endpoint.replace("page=1", f"page={last.group(1)}")
-                _, _, rows = self._call("GET", endpoint)
-            for item in rows if isinstance(rows, list) else []:
-                body = str(item.get("body") or "")
-                if not body.strip():
-                    continue
-                out.append({"kind": kind, "body": body, "created_at": item.get("created_at") or item.get("submitted_at"),
-                            "author": ((item.get("user") or {}).get("login") or "Unknown"), "url": item.get("html_url") or "",
-                            "path": item.get("path") or ""})
+            page, found = max(1, int(last.group(1))) if last else 1, 0
+            while page >= 1 and found < DETAIL_COMMENT_LIMIT:
+                rows = first if page == 1 else self._call("GET", f"{endpoint}?per_page=100&page={page}")[2]
+                for item in rows if isinstance(rows, list) else []:
+                    body = str(item.get("body") or "")
+                    if not body.strip():
+                        continue
+                    found += 1
+                    out.append({"kind": kind, "body": body, "created_at": item.get("created_at") or item.get("submitted_at"),
+                                "author": ((item.get("user") or {}).get("login") or "Unknown"), "url": item.get("html_url") or "",
+                                "path": item.get("path") or ""})
+                page -= 1
         out.sort(key=lambda c: _ts(c.get("created_at")) or 0, reverse=True)
-        return out[:5]
+        return out[:DETAIL_COMMENT_LIMIT]
 
     def threads(self, view: str = "unread", category: str = "all") -> list[dict]:
         """Inbox threads, newest first, each with its categories and (for a pull request) its state and CI."""
