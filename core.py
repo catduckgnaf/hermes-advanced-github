@@ -1015,7 +1015,7 @@ class Mirror:
             self.cleanup_read_threads(now)
         also = "" if g is None else f" and {g} on Gitea"
         if failed:
-            return {"ok": False, "message": f"Marked {n} read on GitHub{also}; "
+            return {"ok": False, "message": f"Marked notifications read in {completed} repositories{also}; "
                     f"failed in {len(failed)}: {'; '.join(failed)}"}
         return {"ok": True, "message": f"Marked {n} read on GitHub{also}."}
 

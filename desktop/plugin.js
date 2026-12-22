@@ -640,7 +640,7 @@ function GitHubPage({ ctx }) {
     },
     onError: err => host.notifyError(err, 'Could not refresh') })
   const data = query.data
-  // Which service and which account each token belongs to, so it is never a guess whose inbox this is.
+  // Which service and which account the page is showing, so it is never a guess whose inbox this is.
   const accounts = (data?.sources || []).map(s =>
     `${s.service} ${s.account ? `@${s.account}` : '(account unknown)'}${s.service === 'GitHub' ? '' : ` on ${s.host}`}`)
   const waiting = data?.category_unread?.waiting || 0
