@@ -49,6 +49,35 @@ def test_pr_preview_paginates_past_100_threads_for_recent_reply():
     assert comments[0]["body"] == "Recent reply on older thread"
 
 
+def test_pr_comment_cache_is_refreshed_when_its_validity_marker_is_missing(gh, monkeypatch):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    node["comments"] = {"nodes": [{"body": "Fresh cached comment", "createdAt": "2026-12-20T12:00:00Z",
+        "author": {"login": "reviewer-a"}, "url": "https://github.com/sample/app/pull/7#issuecomment-3"}]}
+    stale = core.pr_row(node)
+    stale["comments"] = "[]"
+    stale["comments_updated_at"] = 0
+    mirror._replace("pr", [stale])
+    calls = []
+
+    def graphql(query, variables):
+        calls.append(query)
+        return {"mine": {"nodes": [node]}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    cached = mirror.pr_row("sample/app", 7)
+    assert json.loads(cached["comments"])[0]["body"] == "Fresh cached comment"
+    assert cached["comments_updated_at"] == cached["updated_at"]
+    assert len(calls) == 1
+
+    def no_refetch(query, variables):
+        raise AssertionError("unchanged PR comments should reuse their valid cache")
+
+    monkeypatch.setattr(mirror, "_graphql", no_refetch)
+    mirror._poll_prs(2)
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))

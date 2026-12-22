@@ -35,7 +35,7 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS pr(
   key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, url TEXT, author TEXT,
   state TEXT, draft INTEGER NOT NULL DEFAULT 0, ci TEXT, review TEXT, updated_at REAL,
   mine INTEGER NOT NULL DEFAULT 0, review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0,
-  in_my_repos INTEGER NOT NULL DEFAULT 0, comments TEXT NOT NULL DEFAULT '[]');
+  in_my_repos INTEGER NOT NULL DEFAULT 0, comments TEXT NOT NULL DEFAULT '[]', comments_updated_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 """
@@ -504,7 +504,7 @@ def pr_row(node: dict) -> Optional[dict]:
             "author": (node.get("author") or {}).get("login") or "", "state": (node.get("state") or "").lower(),
             "draft": 1 if node.get("isDraft") else 0, "ci": CI.get(str(rollup or ""), ""),
             "review": (node.get("reviewDecision") or "").lower(), "updated_at": _ts(node.get("updatedAt")),
-            "comments": json.dumps(comments[:5], ensure_ascii=False)}
+            "comments": json.dumps(comments[:5], ensure_ascii=False), "comments_updated_at": _ts(node.get("updatedAt"))}
 
 
 def complete_review_threads(node: dict, fetch_page) -> dict:
@@ -747,7 +747,7 @@ class Mirror:
             if m and (m.group(1), m.group(2), int(m.group(3))) not in wanted:
                 wanted.append((m.group(1), m.group(2), int(m.group(3))))
         found: dict[str, dict] = {}
-        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments FROM pr")}
+        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at FROM pr")}
         completed: dict[str, dict] = {}
         login = self.meta("login")
         open_prs = "is:pr is:open archived:false"
@@ -763,10 +763,11 @@ class Mirror:
                 return completed[key]
             old = previous_prs.get(key)
             current_updated = _ts(node.get("updatedAt"))
-            if old and old.get("updated_at") == current_updated:
+            if old and old.get("updated_at") == current_updated and old.get("comments_updated_at") == current_updated:
                 row = pr_row(node)
                 if row:
                     row["comments"] = old.get("comments") or "[]"
+                    row["comments_updated_at"] = old["comments_updated_at"]
                     completed[key] = row
                 return row
             initial = node.get("reviewThreads") or {}

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- GitHub inbox and waiting pull request rows show a batched latest-comment preview and can expand up to five recent issue, pull request, review, or inline comments. Expanded comments are loaded on demand through the profile-scoped backend, capped at 4,000 characters each, and never mark notifications read. The preview query follows additional review-thread pages only when a pull request has changed, so a recent reply on an older thread can appear without adding a request on every poll. Gitea rows are unchanged.
+- GitHub inbox and waiting pull request rows show a batched latest-comment preview and can expand up to five recent issue, pull request, review, or inline comments. Expanded comments are loaded on demand through the profile-scoped backend, capped at 4,000 characters each, and never mark notifications read. The preview query follows additional review-thread pages only when a pull request has changed, so a recent reply on an older thread can appear without adding a request on every poll; a timestamp validity marker refreshes older cached PR rows once. Gitea rows are unchanged.
 
 ## 0.1.9
 
