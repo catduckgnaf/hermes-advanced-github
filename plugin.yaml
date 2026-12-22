@@ -1,7 +1,7 @@
 name: advanced-github
 label: Advanced GitHub
 kind: standalone
-version: 0.1.9
+version: 0.2.0
 author: catduck
 homepage: https://github.com/catduckgnaf/hermes-advanced-github
 image: https://raw.githubusercontent.com/catduckgnaf/hermes-advanced-github/main/assets/catalog-banner.png
