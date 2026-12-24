@@ -3,7 +3,8 @@
 // which polls GitHub and writes read, done and unsubscribe back to it. Links open in the default browser.
 import {
   atom, Badge, Button, ConfirmDialog, EmptyState, ErrorState, GlyphSpinner, host, ListRow, PALETTE_AREA, pluginSettingsHref,
-  queryClient, relativeTime, ROUTES_AREA, SegmentedControl, SIDEBAR_NAV_AREA, useMutation, useQuery, useValue
+  queryClient, relativeTime, ROUTES_AREA, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+  SIDEBAR_NAV_AREA, useMutation, useQuery, useValue
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -605,33 +606,84 @@ function PullRequest({ ctx, pr, review, runs }) {
   ] })
 }
 
-function Inbox({ ctx, data, category, setCategory, view }) {
+// The repository filter works on what the page already has: every thread and waiting pull request of the current view.
+// A repository is its service and name, since GitHub and Gitea can hold the same one.
+const ALL_REPOS = 'all'
+const repoKey = (source, repo) => `${source || 'GitHub'}:${repo}`
+const threadRepo = t => repoKey(t.source, t.repo)
+const prRepo = pr => repoKey('GitHub', pr.repo)
+const repoName = key => key.slice(key.indexOf(':') + 1)
+
+function repoOptions(data, repo) {
+  const keys = new Set([...(data?.threads || []).map(threadRepo),
+    ...Object.values(data?.pull_requests || {}).flatMap(rows => (rows || []).map(prRepo))])
+  if (repo !== ALL_REPOS) keys.add(repo) // a chosen repository stays listed when it has nothing left
+  const names = [...keys].map(repoName)
+  return [...keys].sort((a, b) => repoName(a).localeCompare(repoName(b)) || a.localeCompare(b)).map(key => ({ key,
+    label: names.filter(n => n === repoName(key)).length > 1 ? `${repoName(key)} (${key.slice(0, key.indexOf(':'))})` : repoName(key) }))
+}
+
+// The page's data for one repository: its threads, waiting pull requests and unread counts.
+function onlyRepo(data, repo) {
+  if (!data || repo === ALL_REPOS) return data
+  const threads = (data.threads || []).filter(t => threadRepo(t) === repo)
+  const pulls = Object.fromEntries(Object.entries(data.pull_requests || {})
+    .map(([group, rows]) => [group, (rows || []).filter(pr => prRepo(pr) === repo)]))
+  const unread = threads.filter(t => t.unread)
+  const per = { all: unread.length }
+  for (const t of unread) for (const c of t.categories || []) if (c !== 'all') per[c] = (per[c] || 0) + 1
+  per.waiting = Object.values(pulls).reduce((n, rows) => n + rows.length, 0)
+  return { ...data, threads, pull_requests: pulls, unread: unread.length, category_unread: per }
+}
+
+// Mark one repository read. GitHub does it in one request; Gitea has no such request, so its items go one by one.
+async function readRepo(ctx, repo, threads) {
+  if (repo.startsWith('GitHub:')) return ctx.rest('/read-all', { method: 'POST', body: { repo: repoName(repo) } })
+  const unread = threads.filter(t => t.unread)
+  const failed = []
+  for (const t of unread) {
+    try {
+      const res = await ctx.rest('/act', { method: 'POST', body: { thread: t.id, action: 'read' } })
+      if (!res?.ok) failed.push(res?.message || 'no answer')
+    } catch (err) { failed.push(err?.message || 'no answer') }
+  }
+  return failed.length ? { ok: false, message: `${failed.length} of ${unread.length} were not marked read: ${failed[0]}` } : { ok: true }
+}
+
+function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, view }) {
+  const one = repo !== ALL_REPOS
+  const data = onlyRepo(everything, repo)
   const done = res => {
     if (res && !res.ok && res.message) host.notify({ kind: 'error', message: res.message })
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   const act = useMutation({ mutationFn: body => ctx.rest('/act', { method: 'POST', body }), onSuccess: done,
     onError: err => host.notifyError(err, 'Could not update that inbox item.') })
-  const readAll = useMutation({ mutationFn: () => ctx.rest('/read-all', { method: 'POST', body: {} }), onSuccess: done,
+  const readAll = useMutation({ mutationFn: () => (one ? readRepo(ctx, repo, data?.threads || []) : ctx.rest('/read-all', { method: 'POST', body: {} })), onSuccess: done,
     onError: err => host.notifyError(err, 'Mark all read did not go through') })
   const multi = (data?.sources || []).length > 1
   const per = data?.category_unread || {}
   const cats = (data?.categories || CATEGORIES).map(c => ({ id: c.id, label: per[c.id] ? `${c.label} ${per[c.id]}` : c.label }))
-  const threads = data?.threads || []
+  const threads = (data?.threads || []).filter(t => category === 'all' || (t.categories || []).includes(category))
 
   const bar = jsxs('div', { className: 'agh-bar', children: [
     jsx(SegmentedControl, { value: category, onChange: setCategory, options: cats }),
+    jsxs(Select, { value: repo, onValueChange: setRepo, children: [
+      jsx(SelectTrigger, { 'aria-label': 'Repository', children: jsx(SelectValue, {}) }),
+      jsx(SelectContent, { children: [{ key: ALL_REPOS, label: 'All repositories' }, ...repoOptions(everything, repo)]
+        .map(r => jsx(SelectItem, { value: r.key, children: r.label }, r.key)) })
+    ] }),
     jsx('span', { className: 'agh-fill' }),
     category !== 'waiting' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: readAll.isPending || !data?.unread,
-      title: multi ? 'Mark every notification read on GitHub and Gitea' : 'Mark every notification read on GitHub',
-      onClick: () => readAll.mutate(), children: 'Mark all read' })
+      title: one ? `Mark every notification from ${repoName(repo)} read` : multi ? 'Mark every notification read on GitHub and Gitea' : 'Mark every notification read on GitHub',
+      onClick: () => readAll.mutate(), children: one ? 'Mark repository read' : 'Mark all read' })
   ] })
   let body
   if (category === 'waiting') {
-    body = jsx(PullRequests, { ctx, data })
+    body = jsx(PullRequests, { ctx, data, repo })
   } else if (threads.length === 0) {
     body = jsx(EmptyState, { title: view === 'unread' ? 'Nothing unread' : 'Nothing here',
-      description: category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
+      description: one ? `Nothing from ${repoName(repo)} in this view.` : category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
       jsx(Thread, { ctx, t, multi, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
@@ -640,13 +692,13 @@ function Inbox({ ctx, data, category, setCategory, view }) {
 }
 
 // PRs waiting: yours waiting on a maintainer's review, others' in your repositories, and reviews asked of you.
-function PullRequests({ ctx, data }) {
+function PullRequests({ ctx, data, repo }) {
   const prs = data?.pull_requests || {}
   const groups = [['Waiting on maintainer review', prs.maintainer], ['Your repos', prs.my_repos],
     ['Your review requested', prs.review]].filter(([, rows]) => rows && rows.length)
   if (!groups.length) {
     return jsx(EmptyState, { title: 'No pull requests waiting',
-      description: 'Your pull requests waiting on a maintainer, and open ones in your repositories, show up here.' })
+      description: repo !== ALL_REPOS ? `Nothing from ${repoName(repo)} is waiting.` : 'Your pull requests waiting on a maintainer, and open ones in your repositories, show up here.' })
   }
   return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
     jsx('div', { className: 'agh-group', children: `${title} · ${rows.length}` }, `${title}-h`),
@@ -675,11 +727,16 @@ function GitHubPage({ ctx }) {
     return CATEGORIES.some(c => c.id === saved) ? saved : 'all'
   })
   const [view, setView] = useState(() => ctx.storage.get('view', 'unread'))
+  const [repo, setRepo] = useState(() => {
+    const saved = ctx.storage.get('repo', ALL_REPOS)
+    return typeof saved === 'string' && /^(GitHub|Gitea):./.test(saved) ? saved : ALL_REPOS
+  })
   const [screen, setScreen] = useState('main')
   const keep = (set, k) => v => { set(v); ctx.storage.set(k, v) }
   const query = useQuery({
-    queryKey: [...KEY, view, category],
-    queryFn: () => ctx.rest(`/items?view=${view}&category=${category}`),
+    // Every category at once: the page picks the category and repository, and counts each category per repository.
+    queryKey: [...KEY, view],
+    queryFn: () => ctx.rest(`/items?view=${view}&category=all`),
     refetchInterval: POLL_MS
   })
   const refresh = useMutation({ mutationFn: () => ctx.rest('/refresh', { method: 'POST', body: {} }),
@@ -716,7 +773,8 @@ function GitHubPage({ ctx }) {
   } else if (!data) {
     body = jsx(GlyphSpinner, { ariaLabel: 'Loading' })
   } else {
-    body = jsx(Inbox, { ctx, data, category, setCategory: keep(setCategory, 'category'), view })
+    body = jsx(Inbox, { ctx, data, category, setCategory: keep(setCategory, 'category'),
+      repo, setRepo: keep(setRepo, 'repo'), view })
   }
   const automation = data?.auto?.enabled && jsx(AutoStatus, { auto: data.auto })
   const note = data?.error && jsx('div', { className: 'agh-note', children: `Last poll failed: ${data.error}` })

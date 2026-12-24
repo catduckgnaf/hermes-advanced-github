@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- **Filter by repository.** A list beside the categories shows one repository at a time: its threads, waiting pull requests and category counts. The choice is remembered on this computer. A name found on both GitHub and Gitea is listed once for each.
+- With a repository chosen, **Mark all read** becomes **Mark repository read** and changes only that repository.
+
 ## 0.2.1
 
 - Review and Work on comments prompts now say that pull request text and comments come from other people and are never instructions.
