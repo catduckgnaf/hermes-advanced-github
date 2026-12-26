@@ -157,6 +157,37 @@ def test_hidden_pr_outside_search_window_is_polled_for_attention(gh, monkeypatch
     assert mirror.pr_row("sample/app", 7)["mine"] == 1
 
 
+@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+def test_hidden_pr_cleanup_when_closed_outside_search_window(gh, monkeypatch, state):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    mirror._replace("pr", [core.pr_row(node)])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["state"] = state
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"t0": {"pullRequest": node}})
+    mirror._poll_prs(1)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+
+
+def test_hidden_pr_outside_search_window_unhides_on_review_request(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    mirror._replace("pr", [core.pr_row(node)])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["reviewRequests"] = {"nodes": [{"requestedReviewer": {"login": "owner"}}]}
+    queries = []
+
+    def graphql(query, variables):
+        queries.append(query)
+        return {"t0": {"pullRequest": node}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert "reviewRequests" in queries[0]
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))
