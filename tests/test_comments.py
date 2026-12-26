@@ -91,6 +91,124 @@ def test_pr_comment_cache_is_refreshed_when_its_validity_marker_is_missing(gh, m
     assert len(calls) == 2
 
 
+def test_unchanged_preview_marker_does_not_mask_new_review_activity(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    old = core.pr_row(node)
+    old["unhide_snapshot"] = json.dumps({"activity": {"earlier": "2026-01-01T00:00:00Z"}})
+    mirror._replace("pr", [old])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["activityReviews"] = {"nodes": [{"submittedAt": "2026-12-21T12:00:00Z",
+                                          "author": {"login": "reviewer"}}]}
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"mine": {"nodes": [node]}})
+    mirror._poll_prs(1)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+    activity = json.loads(mirror.pr_row("sample/app", 7)["unhide_snapshot"])["activity"]
+    assert set(activity) >= {"earlier", "reviewer"}
+
+
+def test_inflight_poll_does_not_unhide_a_newer_hide_snapshot(gh, monkeypatch):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    node["reviewDecision"] = "REVIEW_REQUIRED"
+    old = core.pr_row(node)
+    mirror._replace("pr", [old])
+
+    def graphql(query, variables):
+        # Another mirror writes newer state and the user hides it while this
+        # older request is in flight. Its response must not undo that hide.
+        mirror.db.execute("UPDATE pr SET review='approved' WHERE key='sample/app#7'")
+        mirror.set_pr_visibility(["sample/app#7"], True)
+        return {"mine": {"nodes": [node]}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert "sample/app#7" in mirror.hidden_pr_keys()
+    assert mirror.pr_row("sample/app", 7)["review"] == "approved"
+
+    # A later poll still observes a real subsequent decision change.
+    node["reviewDecision"] = "CHANGES_REQUESTED"
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"mine": {"nodes": [node]}})
+    mirror._poll_prs(2)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+
+
+def test_inflight_poll_does_not_undo_unhide_and_rehide_with_same_snapshot(gh, monkeypatch):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    node["reviewDecision"] = "APPROVED"
+    mirror._replace("pr", [core.pr_row(node)])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["reviewDecision"] = "CHANGES_REQUESTED"
+
+    def graphql(query, variables):
+        # A user changes their mind while an older poll is in flight. The
+        # second hide has identical signals, but is a distinct user action.
+        mirror.set_pr_visibility(["sample/app#7"], False)
+        mirror.set_pr_visibility(["sample/app#7"], True)
+        return {"mine": {"nodes": [node]}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert "sample/app#7" in mirror.hidden_pr_keys()
+    assert mirror.pr_row("sample/app", 7)["review"] == "approved"
+
+
+def test_hidden_pr_outside_search_window_is_polled_for_attention(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    old = core.pr_row(node)
+    old["mine"] = 1
+    mirror._replace("pr", [old])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["activityReviews"] = {"nodes": [{"submittedAt": "2026-12-21T12:00:00Z",
+                                          "author": {"login": "reviewer"}}]}
+    calls = []
+
+    def graphql(query, variables):
+        calls.append(variables)
+        return {"t0": {"pullRequest": node}} if variables.get("o0") == "sample" else {}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert any(call.get("o0") == "sample" and call.get("p0") == 7 for call in calls)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+    assert mirror.pr_row("sample/app", 7)["mine"] == 1
+
+
+@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+def test_hidden_pr_cleanup_when_closed_outside_search_window(gh, monkeypatch, state):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    mirror._replace("pr", [core.pr_row(node)])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["state"] = state
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"t0": {"pullRequest": node}})
+    mirror._poll_prs(1)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+
+
+def test_hidden_pr_outside_search_window_unhides_on_review_request(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    mirror._replace("pr", [core.pr_row(node)])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["reviewRequests"] = {"nodes": [{"requestedReviewer": {"login": "owner"}}]}
+    queries = []
+
+    def graphql(query, variables):
+        queries.append(query)
+        return {"t0": {"pullRequest": node}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert "reviewRequests" in queries[0]
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))

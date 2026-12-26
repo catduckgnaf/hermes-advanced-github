@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 import urllib.error
@@ -35,6 +36,7 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
+GITEA_HIDDEN_PER_POLL = 10  # hidden Gitea pull requests checked per poll; the rest take their turn
 PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest preview
 PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
 PREVIEW_BODY_CHARS = 400  # stored per preview; the page shows 280 and needs to know when it cut
@@ -44,6 +46,7 @@ THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
 ISSUE_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/issues/(\d+)$")
+GITEA_PR_RE = re.compile(r"/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pulls|issues)/(\d{1,9})$")
 DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ignored_repositories": "",
             # Automatic local cleanup for already-read inbox threads (0 disables each limit; local mirror only).
             "read_cleanup_max_age_days": 0, "read_cleanup_max_items": 0,
@@ -88,16 +91,32 @@ CREATE TABLE IF NOT EXISTS pr(
   key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, url TEXT, author TEXT,
   state TEXT, draft INTEGER NOT NULL DEFAULT 0, ci TEXT, review TEXT, updated_at REAL,
   mine INTEGER NOT NULL DEFAULT 0, review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0,
-  in_my_repos INTEGER NOT NULL DEFAULT 0, comments TEXT NOT NULL DEFAULT '[]', comments_updated_at REAL NOT NULL DEFAULT 0);
+  in_my_repos INTEGER NOT NULL DEFAULT 0, comments TEXT NOT NULL DEFAULT '[]', comments_updated_at REAL NOT NULL DEFAULT 0,
+  unhide_snapshot TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS pr_visibility(key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 """
 
+# Columns added since the first release (schema 2). A mirror from any older version gets the ones it lacks.
+ADDED_COLUMNS = {
+    "thread": {"source": "TEXT NOT NULL DEFAULT 'GitHub'", "comment_preview": "TEXT NOT NULL DEFAULT ''",
+               "comment_preview_updated_at": "REAL"},
+    "pr": {"in_my_repos": "INTEGER NOT NULL DEFAULT 0", "comments": "TEXT NOT NULL DEFAULT '[]'",
+           "comments_updated_at": "REAL NOT NULL DEFAULT 0", "unhide_snapshot": "TEXT NOT NULL DEFAULT '{}'"},
+    "pr_visibility": {"snapshot": "TEXT NOT NULL DEFAULT '{}'", "after_poll": "INTEGER NOT NULL DEFAULT 0",
+                      "checked": "INTEGER NOT NULL DEFAULT 0"},
+}
+
+# Hiding does not rely on the capped thread previews to notice a reply: GitHub submits every thread comment
+# inside a review, so activityReviews carries its author and time however many comments follow it on the thread.
 PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft reviewDecision updatedAt
   author {{ login }} repository {{ nameWithOwner }}
-  comments(last: 1) {{ nodes {{ body createdAt author {{ login }} url }} }}
-  reviews(last: {PREVIEW_REVIEW_LIMIT}) {{ nodes {{ body submittedAt author {{ login }} url }} }}
-  reviewThreads(first: {PREVIEW_THREAD_LIMIT}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ comments(last: 1) {{ nodes {{ body path createdAt author {{ login }} url }} }} }} }}
+  comments(last: 100) {{ nodes {{ body createdAt author {{ login }} url }} }}
+  reviews(last: 10) {{ nodes {{ body submittedAt author {{ login }} url }} }}
+  activityReviews: reviews(last: 100) {{ nodes {{ submittedAt author {{ login }} }} }}
+  reviewRequests(first: 100) {{ nodes {{ requestedReviewer {{ ... on User {{ login }} }} }} }}
+  reviewThreads(first: {PREVIEW_THREAD_LIMIT}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ comments(last: 10) {{ nodes {{ body path createdAt author {{ login }} url }} }} }} }}
   commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }}"""
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
@@ -487,6 +506,43 @@ def thread_row(n: dict) -> dict:
             "private": 1 if repo.get("private") else 0, "source": "GitHub"}
 
 
+HIDE_SIGNALS = ("ci", "review", "review_requested")
+
+
+def pr_unhide_reasons(old: Optional[dict], current: dict, login: Optional[str]) -> list[str]:
+    """Compare persisted snapshots, requiring an identity only for author signals."""
+    if not old:
+        return []
+    me = (login or "").casefold()
+
+    def changed(field: str) -> bool:
+        if not me:
+            return False
+        before = old.get(field) or {}
+        updated = old.get("updated_at") or 0
+        for author, timestamp in (current.get(field) or {}).items():
+            when = _ts(timestamp) or 0
+            if author.casefold() == me or when <= (_ts(before.get(author)) or 0):
+                continue
+            # Activity can be old yet first seen now (a migrated row, a thread page that failed), so it must
+            # also be later than the pull request's own last update when it was hidden. GitHub stamps that
+            # update with the event's second, so where activity was recorded, another event in it is new.
+            if when > updated or (before and when == updated):
+                return True
+        return False
+
+    reasons = []
+    if changed("activity"):
+        reasons.append("activity")
+    if old.get("review") != current.get("review"):
+        reasons.append("review_decision")
+    if not old.get("review_requested") and current.get("review_requested"):
+        reasons.append("review_requested")
+    if old.get("ci") != "failure" and current.get("ci") == "failure":
+        reasons.append("ci_failure")
+    return reasons
+
+
 def pr_row(node: dict) -> Optional[dict]:
     if not isinstance(node, dict) or not node.get("number") or not node.get("repository"):
         return None
@@ -494,10 +550,24 @@ def pr_row(node: dict) -> Optional[dict]:
     rollup = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state")
     repo = node["repository"]["nameWithOwner"]
     comments = []
+    activity, reviews = {}, {}
+
+    def record(item, date, destination):
+        author = ((item.get("author") or {}).get("login") or "").casefold()
+        timestamp = item.get(date)
+        if author and _ts(timestamp) and (_ts(timestamp) or 0) > (_ts(destination.get(author)) or 0):
+            destination[author] = timestamp
+
     for item in ((node.get("comments") or {}).get("nodes") or []):
+        if item:
+            record(item, "createdAt", activity)
         if item and str(item.get("body") or "").strip():
             comments.append({"kind": "conversation", "body": str(item.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": item.get("createdAt"),
                              "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""})
+    for review in ((node.get("activityReviews") or node.get("reviews") or {}).get("nodes") or []):
+        if review:
+            record(review, "submittedAt", activity)
+            record(review, "submittedAt", reviews)
     for review in ((node.get("reviews") or {}).get("nodes") or []):
         if review and str(review.get("body") or "").strip():
             comments.append({"kind": "review", "body": str(review.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": review.get("submittedAt"),
@@ -506,6 +576,9 @@ def pr_row(node: dict) -> Optional[dict]:
     # comment in each thread so an older review's recent reply can be previewed.
     for thread in ((node.get("reviewThreads") or {}).get("nodes") or []):
         items = ((thread or {}).get("comments") or {}).get("nodes") or []
+        for entry in items:
+            if entry:
+                record(entry, "createdAt", activity)
         item = items[-1] if items else None
         if item and str(item.get("body") or "").strip():
             comments.append({"kind": "inline", "body": str(item.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": item.get("createdAt"),
@@ -517,6 +590,7 @@ def pr_row(node: dict) -> Optional[dict]:
             "author": (node.get("author") or {}).get("login") or "", "state": (node.get("state") or "").lower(),
             "draft": 1 if node.get("isDraft") else 0, "ci": CI.get(str(rollup or ""), ""),
             "review": (node.get("reviewDecision") or "").lower(), "updated_at": _ts(node.get("updatedAt")),
+            "unhide_snapshot": json.dumps({"activity": activity, "reviews": reviews}),
             "comments": json.dumps(comments[:5], ensure_ascii=False), "comments_updated_at": _ts(node.get("updatedAt"))}
 
 
@@ -566,6 +640,19 @@ def pr_key_of(api_url: str) -> str:
     return f"{m.group(1)}/{m.group(2)}#{m.group(3)}" if m else ""
 
 
+def gitea_pr_key(t: dict) -> str:
+    """``gitea:owner/repo#N`` for a Gitea row about a pull request (its notification or an Actions run), else ``""``."""
+    if t.get("source") != "Gitea" or t.get("type") not in ("Pull", "WorkflowRun"):
+        return ""
+    match = GITEA_PR_RE.search(t.get("api_url") or "")
+    return f"gitea:{match.group(1)}#{int(match.group(2))}" if match else ""
+
+
+def thread_pr_key(t: dict) -> str:
+    """The key a thread's pull request is hidden under, whichever service it is from."""
+    return gitea_pr_key(t) or pr_key_of(t.get("api_url") or "")
+
+
 # --------------------------------------------------------------------------- the mirror
 
 def credential_mark(*parts: str) -> str:
@@ -589,10 +676,24 @@ class Mirror:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);")
-        if self.meta("schema") != SCHEMA_VERSION:  # a cache: rebuild it rather than migrate it
-            self.db.executescript("DROP TABLE IF EXISTS thread; DROP TABLE IF EXISTS pr; DELETE FROM meta;")
         self.db.executescript(SCHEMA)
-        self.set_meta(schema=SCHEMA_VERSION)
+        # Shared mirrors may be opened by several profiles at once. Serialize the
+        # schema check and migration so a second opener observes the new column.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            added = False
+            for table, wanted in ADDED_COLUMNS.items():
+                present = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                for column in wanted.keys() - present:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {wanted[column]}")
+                    added = added or table != "pr_visibility"
+            if added:  # the next poll reads everything again, so the new columns are filled in
+                self.set_meta(modified="", last_full=0, prs_at=0)
+            self.set_meta(schema=SCHEMA_VERSION)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         self.db.close()
@@ -710,6 +811,7 @@ class Mirror:
                             self.set_meta(gitea_login=gitea.login(api_url, self.gitea_token), gitea_login_for=mark)
                         except gitea.GiteaError:
                             pass
+                    self._check_hidden_gitea(api_url)
                 except gitea.GiteaError as exc:
                     self.set_meta(gitea_error=str(exc))
             else:
@@ -720,6 +822,51 @@ class Mirror:
             raise
         self.set_meta(error="", last_ok=now)
         return "changed" if self._signature() != before else "unchanged"
+
+    def _check_hidden_gitea(self, api_url: str) -> None:
+        """Ask Gitea about pull requests that are hidden right now, ``GITEA_HIDDEN_PER_POLL`` at a time, the ones
+        waiting longest first. A check that fails changes nothing and is repeated on a later turn."""
+        login = self.meta("gitea_login")
+        if not login:  # without it the user's own activity cannot be told from anyone else's
+            return
+        due = self.db.execute("SELECT key, snapshot FROM pr_visibility WHERE key LIKE 'gitea:%' "
+                              "ORDER BY checked, key LIMIT ?", (GITEA_HIDDEN_PER_POLL,)).fetchall()
+        for hide in due:
+            key, stored = hide["key"], hide["snapshot"]
+            self.db.execute("UPDATE pr_visibility SET checked=(SELECT MAX(checked) FROM pr_visibility) + 1 "
+                            "WHERE key=?", (key,))
+            repo, _, number = key.removeprefix("gitea:").rpartition("#")
+            try:
+                baseline = json.loads(stored)
+                since = float(baseline["updated_at"])
+                seen = gitea.pull_signals(api_url, repo, int(number), self.gitea_token, login, since,
+                                          baseline.get("review_comments"))
+            except (gitea.GiteaError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                # Said on the page: a token that lacks a scope would otherwise leave it hidden without a word.
+                self.set_meta(gitea_error=f"Hidden pull request {repo}#{number} could not be checked: {exc}"[:300])
+                continue
+            # ``snapshot=?``: a hide undone, made again or checked by another poll meanwhile is left alone.
+            if seen["state"] != "open":
+                self.db.execute("DELETE FROM pr_visibility WHERE key=? AND snapshot=?", (key, stored))
+                continue
+            current = {field: seen[field] for field in ("activity", *HIDE_SIGNALS)}
+            old = baseline
+            if not baseline.get("checked"):
+                # First look since the hide: nothing was stored from Gitea yet, so what is dated after it is news.
+                old = {"activity": {}, "updated_at": since - 1,
+                       "review": seen["review_at_hide"],
+                       "ci": "failure" if baseline.get("ci") == "failure" or 0 < seen["ci_failed_at"] < int(since) else ""}
+                current["activity"] = {a: t for a, t in seen["activity"].items() if (_ts(t) or 0) >= int(since)}
+            # Only a request dated before the hide was already there. Judged on every check, so one withdrawn and
+            # made again between two checks is news too.
+            old = {**old, "review_requested": seen["review_requested"] and 0 < seen["requested_at"] < int(since)}
+            if pr_unhide_reasons(old, current, login):
+                self.db.execute("DELETE FROM pr_visibility WHERE key=? AND snapshot=?", (key, stored))
+                continue
+            activity = {**(baseline.get("activity") or {}), **seen["activity"]}
+            self.db.execute("UPDATE pr_visibility SET snapshot=? WHERE key=? AND snapshot=?", (json.dumps({
+                **baseline, **current, "activity": activity, "review_comments": seen["review_comments"],
+                "checked": True}), key, stored))
 
     def _poll_inbox(self, now: float, force: bool) -> str:
         mark = credential_mark("github", self.env_token or "")
@@ -752,15 +899,40 @@ class Mirror:
         self.set_meta(modified=modified, last_full=self._f("last_full") if conditional else now)
         return "changed"
 
+    def _start_pr_poll(self) -> int:
+        """The next poll number. Polls can overlap (a forced refresh, another profile) and the user can hide a
+        pull request while one is in flight, so order is decided by these numbers, never by comparing contents."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            number = int(self._f("pr_poll_started")) + 1
+            self.set_meta(pr_poll_started=number)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return number
+
     def _poll_prs(self, now: float) -> None:
         """State, CI and review for the inbox's pull requests and the owner's open ones, in batches."""
+        poll_number = self._start_pr_poll()
         wanted = []
         for r in self.db.execute("SELECT api_url FROM thread WHERE type='PullRequest'"):
             m = PR_API_RE.match(r["api_url"] or "")
             if m and (m.group(1), m.group(2), int(m.group(3))) not in wanted:
                 wanted.append((m.group(1), m.group(2), int(m.group(3))))
+        inbox_wanted = set(wanted)
+        # Include hidden PRs even when they have fallen outside search windows.
+        # Reuse the same batched queries as inbox PRs rather than a new request type.
+        hidden_groups = {}
+        for r in self.db.execute("SELECT p.key, p.repo, p.number, p.mine, p.in_my_repos FROM pr p JOIN pr_visibility v ON v.key=p.key"):
+            if REPO_RE.fullmatch(r["repo"] or ""):
+                owner, name = r["repo"].split("/", 1)
+                item = (owner, name, int(r["number"]))
+                hidden_groups[r["key"]] = {"mine": r["mine"], "in_my_repos": r["in_my_repos"]}
+                if item not in wanted:
+                    wanted.append(item)
         found: dict[str, dict] = {}
-        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at FROM pr")}
+        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at, unhide_snapshot FROM pr")}
         completed: dict[str, dict] = {}
         login = self.meta("login")
         open_prs = "is:pr is:open archived:false"
@@ -775,12 +947,33 @@ class Mirror:
             if key in completed:
                 return completed[key]
             old = previous_prs.get(key)
+            requested = bool(login and any(
+                (((item or {}).get("requestedReviewer") or {}).get("login") or "").casefold() == login.casefold()
+                for item in ((node.get("reviewRequests") or {}).get("nodes") or [])
+            ))
             current_updated = _ts(node.get("updatedAt"))
             if old and old.get("updated_at") == current_updated and old.get("comments_updated_at") == current_updated:
                 row = pr_row(node)
                 if row:
+                    if requested:  # the search also finds team requests, so never overrule it with a 0
+                        row["review_requested"] = 1
                     row["comments"] = old.get("comments") or "[]"
                     row["comments_updated_at"] = old["comments_updated_at"]
+                    # The preview can be cached, but the activity query is fresh even
+                    # when updatedAt is unchanged (for example a new review). Keep
+                    # older paginated thread activity while incorporating fresh data.
+                    try:
+                        prior = json.loads(old.get("unhide_snapshot") or "{}")
+                        fresh = json.loads(row["unhide_snapshot"])
+                        for field in ("activity", "reviews"):
+                            merged = dict(prior.get(field) or {})
+                            for author, timestamp in (fresh.get(field) or {}).items():
+                                if (_ts(timestamp) or 0) > (_ts(merged.get(author)) or 0):
+                                    merged[author] = timestamp
+                            fresh[field] = merged
+                        row["unhide_snapshot"] = json.dumps(fresh)
+                    except (ValueError, TypeError, AttributeError):
+                        pass  # retain the freshly parsed activity
                     completed[key] = row
                 return row
             incomplete = False
@@ -795,7 +988,7 @@ class Mirror:
                     query = """query($o: String!, $n: String!, $p: Int!, $after: String!) {
                       repository(owner: $o, name: $n) { pullRequest(number: $p) {
                         reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
-                          nodes { comments(last: 1) { nodes { body path createdAt author { login } url } } } }
+                          nodes { comments(last: 10) { nodes { body path createdAt author { login } url } } } }
                       } }
                     }"""
                     data = self._graphql(query, {"o": owner, "n": name, "p": number, "after": cursor})
@@ -807,6 +1000,8 @@ class Mirror:
                     incomplete = True  # keep the pull request itself; its preview is retried next refresh
             row = pr_row(node)
             if row:
+                if requested:
+                    row["review_requested"] = 1
                 if incomplete:
                     row["comments_updated_at"] = 0
                 completed[key] = row
@@ -829,7 +1024,10 @@ class Mirror:
             for i in range(len(chunk)):
                 row = prepare_pr(((data.get(f"t{i}") or {}).get("pullRequest")))
                 if row:
-                    row["in_inbox"] = 1
+                    groups = hidden_groups.get(row["key"], {})
+                    row.update(groups)
+                    if chunk[i] in inbox_wanted:
+                        row["in_inbox"] = 1
                     found[row["key"]] = {**found.get(row["key"], {}), **row}
             for label, flag in (("mine", "mine"), ("review", "review_requested"), ("owned", "in_my_repos")):
                 for node in ((data.get(label) or {}).get("nodes") or []):
@@ -837,7 +1035,7 @@ class Mirror:
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
-        self._replace("pr", rows)
+        self._replace("pr", rows, poll_number=poll_number)
         self.set_meta(prs_at=now)
         try:
             self._poll_issue_previews()
@@ -870,9 +1068,16 @@ class Mirror:
                 self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
                                 (json.dumps(preview) if body else "", updated_at, thread_id))
 
-    def _replace(self, table: str, rows: list[dict]) -> None:
+    def _replace(self, table: str, rows: list[dict], *, poll_number: Optional[int] = None) -> None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if table == "pr":
+                if poll_number is not None:
+                    if poll_number < self._f("pr_poll_written"):  # a poll that started later already landed
+                        self.db.execute("COMMIT")
+                        return
+                    self.set_meta(pr_poll_written=poll_number)
+                rows = self._apply_visibility(rows, poll_number)
             self.db.execute(f"DELETE FROM {table}")
             for r in rows:
                 self.db.execute(f"INSERT OR REPLACE INTO {table}({', '.join(r)}) VALUES({', '.join('?' * len(r))})",
@@ -881,6 +1086,33 @@ class Mirror:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
+
+    def _apply_visibility(self, rows: list[dict], poll_number: Optional[int]) -> list[dict]:
+        """End the hides this poll has news for, inside the caller's transaction. A poll that started before the
+        hide, or got no answer for the pull request, says nothing about it: the hide and its row both stay, since
+        without the row it could be neither polled nor unhidden."""
+        by_key = {row["key"]: row for row in rows}
+        for hide in self.db.execute("SELECT key, snapshot, after_poll FROM pr_visibility "
+                                    "WHERE key NOT LIKE 'gitea:%'").fetchall():
+            key = hide["key"]
+            row = by_key.get(key)
+            if not row or (poll_number is not None and hide["after_poll"] >= poll_number):
+                kept = self.db.execute("SELECT * FROM pr WHERE key=?", (key,)).fetchone()
+                if kept:
+                    by_key[key] = dict(kept)
+                continue
+            try:
+                baseline = json.loads(hide["snapshot"] or "{}")
+                current = json.loads(row.get("unhide_snapshot") or "{}")
+            except (ValueError, TypeError):
+                baseline = current = {}
+            signals = {field: row.get(field) for field in HIDE_SIGNALS}
+            if row.get("state") in ("closed", "merged") or (
+                    baseline and current and pr_unhide_reasons(baseline, {**current, **signals}, self.meta("login"))):
+                self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,))
+            else:  # follow these, so failing or being asked again after a recovery counts as news
+                self.db.execute("UPDATE pr_visibility SET snapshot=? WHERE key=?", (json.dumps({**baseline, **signals}), key))
+        return list(by_key.values())
 
     def _replace_source(self, source: str, rows: list[dict]) -> None:
         """Atomically replace just one provider's rows without touching the other inbox."""
@@ -913,12 +1145,67 @@ class Mirror:
 
     def _signature(self) -> tuple:
         return (tuple(tuple(r) for r in self.db.execute("SELECT id, unread, updated_at FROM thread ORDER BY id")),
-                tuple(tuple(r) for r in self.db.execute("SELECT key, state, ci, review FROM pr ORDER BY key")))
+                tuple(tuple(r) for r in self.db.execute("SELECT key, state, ci, review FROM pr ORDER BY key")),
+                tuple(r[0] for r in self.db.execute("SELECT key FROM pr_visibility ORDER BY key")))
 
     # ------------------------------------------------------------------ reading
 
+    def hidden_pr_keys(self) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT key FROM pr_visibility")}
+
+    def set_pr_visibility(self, keys: list[str], hidden: bool) -> list[str]:
+        changed = []
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for key in dict.fromkeys(keys):
+                if not isinstance(key, str):
+                    continue
+                if key.startswith("gitea:"):
+                    if self._set_gitea_visibility(key, hidden):
+                        changed.append(key)
+                    continue
+                row = self.db.execute("SELECT unhide_snapshot, updated_at, ci, review, review_requested FROM pr WHERE key=?", (key,)).fetchone()
+                if not row:
+                    continue
+                if hidden:
+                    try:
+                        snapshot = json.loads(row["unhide_snapshot"] or "{}")
+                        if not isinstance(snapshot, dict):
+                            snapshot = {}
+                    except (ValueError, TypeError):
+                        snapshot = {}
+                    snapshot.update({field: row[field] for field in ("updated_at", *HIDE_SIGNALS)})
+                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot, after_poll) VALUES(?, ?, ?)",
+                                            (key, json.dumps(snapshot), int(self._f("pr_poll_started")))).rowcount
+                else:
+                    count = self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,)).rowcount
+                if count:
+                    changed.append(key)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return changed
+
+    def _set_gitea_visibility(self, key: str, hidden: bool) -> bool:
+        """Hide or show one Gitea pull request, inside the caller's transaction. Nothing is asked of Gitea here:
+        the time of the hide and the newest mirrored run are what later checks are compared with."""
+        if not hidden:
+            return self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,)).rowcount > 0
+        rows = [dict(r) for r in self.db.execute(
+            "SELECT source, type, api_url, reason FROM thread WHERE source='Gitea' ORDER BY updated_at DESC")]
+        rows = [r for r in rows if gitea_pr_key(r) == key]
+        if not rows:
+            return False
+        run = next((r["reason"] for r in rows if r["type"] == "WorkflowRun"), "")
+        snapshot = {"id": secrets.token_hex(8), "updated_at": self.clock(),
+                    "ci": "failure" if run in ("failure", "timed_out") else run}
+        return self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot) VALUES(?, ?)",
+                               (key, json.dumps(snapshot))).rowcount > 0
+
     def prs(self) -> dict[str, dict]:
-        return {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr")}
+        hidden = self.hidden_pr_keys()
+        return {r["key"]: {**dict(r), "hidden": r["key"] in hidden} for r in self.db.execute("SELECT * FROM pr")}
 
     def pr_row(self, repo: str, number: int) -> Optional[dict]:
         """One mirrored pull request by repository and number, or ``None`` when the mirror does not know it."""
@@ -1037,6 +1324,7 @@ class Mirror:
     def threads(self, view: str = "unread", category: str = "all") -> list[dict]:
         """Inbox threads, newest first, each with its categories and (for a pull request) its state and CI."""
         prs = self.prs()
+        hidden = self.hidden_pr_keys()
         where = "unread=1" if view == "unread" else "1"
         out = []
         for r in self.db.execute(f"SELECT * FROM thread WHERE {where} ORDER BY updated_at DESC"):
@@ -1050,8 +1338,12 @@ class Mirror:
             d["pr"] = {k: pr.get(k) for k in ("state", "ci", "review", "draft", "number", "repo", "author")} if pr else None
             if d["pr"]:
                 d["pr"]["draft"] = bool(pr.get("draft"))
+                d["pr"]["hidden"] = bool(pr.get("hidden"))
                 d["pr"]["mine"] = bool(pr.get("mine"))
                 d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
+            key = gitea_pr_key(d)
+            if key:  # only what hiding needs: the mirror holds no state or CI for a Gitea pull request
+                d["pr"] = {"key": key, "repo": d["repo"], "number": int(key.rpartition("#")[2]), "hidden": key in hidden}
             d["categories"] = categories(d, prs)
             cached = (prs.get(d["pr_key"] or "") or {}) if d["source"] == "GitHub" else {}
             d["comment_preview"] = ([json.loads(d["comment_preview"])] if d.get("comment_preview") else
@@ -1067,8 +1359,10 @@ class Mirror:
         login = (self.meta("login") or "").lower()
         rows = [dict(r) for r in self.db.execute("SELECT * FROM pr WHERE state='open' ORDER BY updated_at DESC")
                 if not is_ignored_repo(self.conf, r["repo"])]
+        hidden = self.hidden_pr_keys()
         for r in rows:
             r["draft"] = bool(r["draft"])
+            r["hidden"] = r["key"] in hidden
         theirs = lambda r: r["repo"].split("/", 1)[0].lower() != login
         return {"maintainer": [r for r in rows if r["mine"] and theirs(r) and not r["draft"] and r["review"] not in SETTLED],
                 "my_repos": [r for r in rows if r["in_my_repos"]],
@@ -1076,18 +1370,19 @@ class Mirror:
 
     def counts(self) -> dict:
         prs = self.prs()
+        hidden = self.hidden_pr_keys()
         per = {c: 0 for c in CATEGORIES}
         total = 0
         for r in self.db.execute("SELECT * FROM thread"):
             d = dict(r)
-            if is_ignored_repo(self.conf, d["repo"]):
+            if is_ignored_repo(self.conf, d["repo"]) or thread_pr_key(d) in hidden:
                 continue
             total += 1
             if d["unread"]:
                 d["pr_key"] = pr_key_of(d["api_url"])
                 for c in categories(d, prs):
                     per[c] += 1
-        per["waiting"] = sum(len(v) for v in self.pull_requests().values())
+        per["waiting"] = sum(1 for group in self.pull_requests().values() for pr in group if not pr["hidden"])
         return {"unread": per["all"], "total": total, "category_unread": per}
 
     def cleanup_read_threads(self, now: Optional[float] = None) -> int:
