@@ -1,3 +1,4 @@
+import json
 import sqlite3
 
 from advanced_github import core, service
@@ -38,6 +39,23 @@ def test_shared_mirror_migration_checks_columns_under_write_lock(tmp_path, monke
     assert checked == [True, True]
     first.close()
     second.close()
+
+
+def test_hide_saves_baseline_separately_from_later_mirror_rows(tmp_path):
+    m = core.Mirror(path=tmp_path, conf={})
+    activity = json.dumps({'activity': {'alice': '2026-01-01T00:00:00Z'}})
+    m.db.execute("INSERT INTO pr(key,repo,number,state,ci,review,review_requested,unhide_snapshot) "
+                 "VALUES(?,?,?,?,?,?,?,?)", ('a/b#1', 'a/b', 1, 'open', 'pending', 'approved', 0, activity))
+    assert m.set_pr_visibility(['a/b#1'], True) == ['a/b#1']
+    m.db.execute("UPDATE pr SET unhide_snapshot='{}',ci='success' WHERE key='a/b#1'")
+    m.close()
+    m = core.Mirror(path=tmp_path, conf={})
+    saved = json.loads(m.db.execute("SELECT snapshot FROM pr_visibility WHERE key='a/b#1'").fetchone()[0])
+    assert saved['activity'] == {'alice': '2026-01-01T00:00:00Z'}
+    assert saved['ci'] == 'pending'
+    assert saved['review'] == 'approved'
+    assert not saved['review_requested']
+    m.close()
 
 
 def test_visibility_persists_and_counts_exclude_hidden(tmp_path, monkeypatch):
