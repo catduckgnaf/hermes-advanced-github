@@ -108,6 +108,25 @@ def test_unchanged_preview_marker_does_not_mask_new_review_activity(gh, monkeypa
     assert set(activity) >= {"earlier", "reviewer"}
 
 
+def test_inflight_poll_does_not_unhide_a_newer_hide_snapshot(gh, monkeypatch):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    node["reviewDecision"] = "REVIEW_REQUIRED"
+    old = core.pr_row(node)
+    mirror._replace("pr", [old])
+
+    def graphql(query, variables):
+        # Another mirror writes newer state and the user hides it while this
+        # older request is in flight. Its response must not undo that hide.
+        mirror.db.execute("UPDATE pr SET review='approved' WHERE key='sample/app#7'")
+        mirror.set_pr_visibility(["sample/app#7"], True)
+        return {"mine": {"nodes": [node]}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert "sample/app#7" in mirror.hidden_pr_keys()
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))
