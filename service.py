@@ -60,6 +60,19 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
             m.close()
 
 
+def pr_visibility(keys: list[str], hidden: bool, mirror: Optional[core.Mirror] = None) -> dict:
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        changed = m.set_pr_visibility(keys, hidden)
+        if changed:
+            broadcast()
+        return {"ok": True, "changed": changed}
+    finally:
+        if own:
+            m.close()
+
+
 def act(thread: str, action: str, mirror: Optional[core.Mirror] = None) -> dict:
     own = mirror is None
     m = mirror or core.Mirror()

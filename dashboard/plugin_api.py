@@ -72,6 +72,16 @@ def act(body: Act) -> dict:
     return _service().act(body.thread, body.action)
 
 
+class PrVisibility(BaseModel):
+    keys: list[str] = Field(max_length=1000)
+    hidden: bool
+
+
+@router.post("/pr-visibility")
+def pr_visibility(body: PrVisibility) -> dict:
+    return _service().pr_visibility(body.keys, body.hidden)
+
+
 @router.post("/read-all")
 def read_all(body: ReadAll) -> dict:
     return _service().read_all(body.repo)

@@ -52,6 +52,7 @@ const CSS = `
 .agh-dot{position:absolute;left:2px;top:18px;width:6px;height:6px;border-radius:50%;background:var(--ui-accent)}
 .agh-row:first-child .agh-dot,.agh-group+.agh-row .agh-dot{top:11px}
 .agh-row[data-unread=false] .agh-row-title{font-weight:500;color:var(--ui-text-secondary)}
+.agh-row[data-hidden=true]{opacity:.6}
 .agh-main{cursor:pointer;display:flex;flex-direction:column;gap:5px;min-width:0}
 .agh-main:hover .agh-row-title{text-decoration:underline}
 .agh-row-title{font-size:13px;font-weight:600;line-height:18px;margin:0;overflow-wrap:anywhere}
@@ -137,13 +138,21 @@ function CommentPanel({ ctx, repo, number, thread, preview }) {
   ] })
 }
 
-function Thread({ ctx, t, act, busy, review, runs, multi }) {
+const visibilityKey = pr => pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null
+const visibilityTitle = 'Hide only in this local mirror; this does not change GitHub.'
+function VisibilityButton({ pr, change, busy }) {
+  const key = visibilityKey(pr)
+  return key && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: visibilityTitle,
+    onClick: () => change([key], !pr.hidden), children: pr.hidden ? 'Unhide' : 'Hide' })
+}
+
+function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visibilityBusy }) {
   const send = action => act({ thread: t.id, action })
   const go = () => {
     open(ctx, t.url)
     if (t.unread) send('read')
   }
-  return jsxs('article', { className: 'agh-row', 'data-unread': t.unread, children: [
+  return jsxs('article', { className: 'agh-row', 'data-unread': t.unread, 'data-hidden': !!t.pr?.hidden, children: [
     t.unread && jsx('span', { className: 'agh-dot', 'aria-label': 'Unread' }),
     jsxs('div', { className: 'agh-main', role: 'link', tabIndex: 0, title: t.url, onClick: go,
       onKeyDown: e => { if (e.key === 'Enter') go() }, children: [
@@ -152,6 +161,7 @@ function Thread({ ctx, t, act, busy, review, runs, multi }) {
           jsx(Badge, { variant: 'muted', size: 'xs', children: TYPE[t.type] || t.type || 'Thread' }),
           t.source && (multi || t.source !== 'GitHub') && jsx(Badge, { variant: 'muted', size: 'xs', children: t.source }),
           jsx(PrBadges, { pr: t.pr }),
+          t.pr?.hidden && jsx(Badge, { variant: 'muted', size: 'xs', children: 'Hidden' }),
           jsx('span', { children: [t.repo, REASON[t.reason] || t.reason.replace(/_/g, ' '), t.comment_url ? 'new comment' : '',
             ago(t.updated_at)].filter(Boolean).join(' · ') })
         ] })
@@ -163,6 +173,7 @@ function Thread({ ctx, t, act, busy, review, runs, multi }) {
     })(),
     jsxs('div', { className: 'agh-actions', children: [
       jsx(Button, { size: 'sm', variant: 'outline', onClick: go, children: 'Open' }),
+      t.source === 'GitHub' && t.pr && VisibilityButton({ pr: t.pr, change: changeVisibility, busy: visibilityBusy }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
         title: t.source === 'Gitea' ? 'Remove it from this inbox until it changes (Gitea has no Done; a notification is marked read there)'
@@ -587,18 +598,20 @@ function PrActions({ ctx, pr, review, runs }) {
   ] })
 }
 
-function PullRequest({ ctx, pr, review, runs }) {
+function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy }) {
   const go = () => open(ctx, pr.url)
-  return jsxs('article', { className: 'agh-row', 'data-unread': true, children: [
+  return jsxs('article', { className: 'agh-row', 'data-unread': true, 'data-hidden': !!pr.hidden, children: [
     jsxs('div', { className: 'agh-main', role: 'link', tabIndex: 0, title: pr.url, onClick: go,
       onKeyDown: e => { if (e.key === 'Enter') go() }, children: [
         jsx('h3', { className: 'agh-row-title', children: pr.title }),
         jsxs('div', { className: 'agh-meta', children: [
           jsx(PrBadges, { pr }),
+          pr.hidden && jsx(Badge, { variant: 'muted', size: 'xs', children: 'Hidden' }),
           jsx('span', { children: [`${pr.repo}#${pr.number}`, pr.author ? `by ${pr.author}` : '', ago(pr.updated_at)]
             .filter(Boolean).join(' · ') })
         ] })
       ] }),
+    jsx('div', { className: 'agh-actions', children: VisibilityButton({ pr, change: changeVisibility, busy: visibilityBusy }) }),
     jsx(CommentPanel, { ctx, repo: pr.repo, number: pr.number, preview: (() => {
       try { return JSON.parse(pr.comments || '[]')[0] || null } catch { return null }
     })() }),
@@ -625,14 +638,15 @@ function repoOptions(data, repo) {
 
 // The page's data for one repository: its threads, waiting pull requests and unread counts.
 function onlyRepo(data, repo) {
-  if (!data || repo === ALL_REPOS) return data
-  const threads = (data.threads || []).filter(t => threadRepo(t) === repo)
+  if (!data) return data
+  const threads = (data.threads || []).filter(t => repo === ALL_REPOS || threadRepo(t) === repo)
   const pulls = Object.fromEntries(Object.entries(data.pull_requests || {})
-    .map(([group, rows]) => [group, (rows || []).filter(pr => prRepo(pr) === repo)]))
-  const unread = threads.filter(t => t.unread)
+    .map(([group, rows]) => [group, (rows || []).filter(pr => repo === ALL_REPOS || prRepo(pr) === repo)]))
+  if (repo === ALL_REPOS && !threads.some(t => t.pr?.hidden) && !Object.values(pulls).flat().some(pr => pr.hidden)) return data
+  const unread = threads.filter(t => t.unread && !t.pr?.hidden)
   const per = { all: unread.length }
   for (const t of unread) for (const c of t.categories || []) if (c !== 'all') per[c] = (per[c] || 0) + 1
-  per.waiting = Object.values(pulls).reduce((n, rows) => n + rows.length, 0)
+  per.waiting = Object.values(pulls).reduce((n, rows) => n + rows.filter(pr => !pr.hidden).length, 0)
   return { ...data, threads, pull_requests: pulls, unread: unread.length, category_unread: per }
 }
 
@@ -652,7 +666,16 @@ async function readRepo(ctx, repo, threads) {
 
 function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, view }) {
   const one = repo !== ALL_REPOS
+  const [undoKeys, setUndoKeys] = useState([])
   const data = onlyRepo(everything, repo)
+  const visibility = useMutation({ mutationFn: body => ctx.rest('/pr-visibility', { method: 'POST', body: { keys: body.keys, hidden: body.hidden } }),
+    onSuccess: (res, body) => {
+      if (!res?.ok) { host.notify({ kind: 'error', message: res?.message || 'Could not change visibility.' }); return }
+      if (body.bulk) setUndoKeys(Array.isArray(res.changed) ? res.changed : (Array.isArray(res.keys) ? res.keys : []))
+      if (body.undo) setUndoKeys([])
+      queryClient.invalidateQueries({ queryKey: KEY })
+    }, onError: err => host.notifyError(err, 'Could not change pull request visibility') })
+  const changeVisibility = (keys, hidden, extra = {}) => visibility.mutate({ keys, hidden, ...extra })
   const done = res => {
     if (res && !res.ok && res.message) host.notify({ kind: 'error', message: res.message })
     queryClient.invalidateQueries({ queryKey: KEY })
@@ -664,7 +687,10 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   const multi = (data?.sources || []).length > 1
   const per = data?.category_unread || {}
   const cats = (data?.categories || CATEGORIES).map(c => ({ id: c.id, label: per[c.id] ? `${c.label} ${per[c.id]}` : c.label }))
-  const threads = (data?.threads || []).filter(t => category === 'all' || (t.categories || []).includes(category))
+  const threads = (data?.threads || []).filter(t => (view === 'all' || !t.pr?.hidden) && (category === 'all' || (t.categories || []).includes(category)))
+  const shownPrs = category === 'waiting' ? Object.values(data?.pull_requests || {}).flat().filter(pr => view === 'all' || !pr.hidden)
+    : threads.filter(t => t.source === 'GitHub').map(t => t.pr).filter(Boolean)
+  const shownKeys = [...new Set(shownPrs.filter(pr => !pr.hidden).map(visibilityKey).filter(Boolean))]
 
   const bar = jsxs('div', { className: 'agh-bar', children: [
     jsx(SegmentedControl, { value: category, onChange: setCategory, options: cats }),
@@ -673,6 +699,10 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
       jsx(SelectContent, { children: [{ key: ALL_REPOS, label: 'All repositories' }, ...repoOptions(everything, repo)]
         .map(r => jsx(SelectItem, { value: r.key, children: r.label }, r.key)) })
     ] }),
+    shownKeys.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: visibility.isPending, title: visibilityTitle,
+      onClick: () => changeVisibility(shownKeys, true, { bulk: true }), children: 'Hide all shown' }),
+    undoKeys.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: visibility.isPending,
+      onClick: () => changeVisibility(undoKeys, false, { undo: true }), children: 'Undo' }),
     jsx('span', { className: 'agh-fill' }),
     category !== 'waiting' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: readAll.isPending || !data?.unread,
       title: one ? `Mark every notification from ${repoName(repo)} read` : multi ? 'Mark every notification read on GitHub and Gitea' : 'Mark every notification read on GitHub',
@@ -680,29 +710,33 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   ] })
   let body
   if (category === 'waiting') {
-    body = jsx(PullRequests, { ctx, data, repo })
+    body = jsx(PullRequests, { ctx, data, repo, view, changeVisibility, visibilityBusy: visibility.isPending })
   } else if (threads.length === 0) {
     body = jsx(EmptyState, { title: view === 'unread' ? 'Nothing unread' : 'Nothing here',
       description: one ? `Nothing from ${repoName(repo)} in this view.` : category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
-      jsx(Thread, { ctx, t, multi, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b) }, `${t.id}:${t.updated_at}`)) })
+      jsx(Thread, { ctx, t, multi, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b),
+        changeVisibility, visibilityBusy: visibility.isPending }, `${t.id}:${t.updated_at}`)) })
   }
-  return [jsx('div', { children: bar }, 'bar'), jsx('div', { children: body }, 'body')]
+  return [jsx('div', { children: bar }, 'bar'), jsx('div', { className: 'agh-foot', children:
+    'Hidden pull requests are excluded from Unread and counts. Switch to All to see and unhide them; hiding only changes this local mirror.' }, 'hidden-note'),
+    jsx('div', { children: body }, 'body')]
 }
 
 // PRs waiting: yours waiting on a maintainer's review, others' in your repositories, and reviews asked of you.
-function PullRequests({ ctx, data, repo }) {
+function PullRequests({ ctx, data, repo, view, changeVisibility, visibilityBusy }) {
   const prs = data?.pull_requests || {}
   const groups = [['Waiting on maintainer review', prs.maintainer], ['Your repos', prs.my_repos],
-    ['Your review requested', prs.review]].filter(([, rows]) => rows && rows.length)
+    ['Your review requested', prs.review]].map(([title, rows]) => [title, (rows || []).filter(pr => view === 'all' || !pr.hidden)])
+    .filter(([, rows]) => rows.length)
   if (!groups.length) {
     return jsx(EmptyState, { title: 'No pull requests waiting',
       description: repo !== ALL_REPOS ? `Nothing from ${repoName(repo)} is waiting.` : 'Your pull requests waiting on a maintainer, and open ones in your repositories, show up here.' })
   }
   return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
-    jsx('div', { className: 'agh-group', children: `${title} · ${rows.length}` }, `${title}-h`),
-    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review }, `${title}-${pr.key}:${pr.updated_at}`))
+    jsx('div', { className: 'agh-group', children: `${title} · ${rows.filter(pr => !pr.hidden).length}` }, `${title}-h`),
+    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review, runs: data?.runs, changeVisibility, visibilityBusy }, `${title}-${pr.key}:${pr.updated_at}`))
   ]) })
 }
 
@@ -749,13 +783,14 @@ function GitHubPage({ ctx }) {
   // Which service and which account the page is showing, so it is never a guess whose inbox this is.
   const accounts = (data?.sources || []).map(s =>
     `${s.service} ${s.account ? `@${s.account}` : '(account unknown)'}${s.service === 'GitHub' ? '' : ` on ${s.host}`}`)
-  const waiting = data?.category_unread?.waiting || 0
+  const pageCounts = onlyRepo(data, repo)
+  const waiting = pageCounts?.category_unread?.waiting || 0
 
   // Unread / All at the top right, as in the Advanced Inbox.
   const head = jsxs('header', { className: 'agh-head', children: [
     jsx('h2', { className: 'agh-title', children: 'Advanced Git' }),
     jsx('span', { className: 'agh-sub', children: data
-      ? [accounts.length ? accounts.join(', ') : (data.login ? `GitHub @${data.login}` : ''), `${data.unread} unread`, waiting ? `${waiting} PRs waiting` : '',
+      ? [accounts.length ? accounts.join(', ') : (data.login ? `GitHub @${data.login}` : ''), `${pageCounts.unread} unread`, waiting ? `${waiting} PRs waiting` : '',
           data.last_ok ? `checked ${ago(data.last_ok)}` : 'not checked yet'].filter(Boolean).join(' · ')
       : '' }),
     (query.isFetching || refresh.isPending) && jsx(GlyphSpinner, { ariaLabel: 'Refreshing' }),
