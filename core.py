@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft reviewDecision updatedAt
   author {{ login }} repository {{ nameWithOwner }}
   comments(last: 100) {{ nodes {{ body createdAt author {{ login }} url }} }}
-  reviews(last: 100) {{ nodes {{ body submittedAt author {{ login }} url }} }}
+  reviews(last: 10) {{ nodes {{ body submittedAt author {{ login }} url }} }}
+  activityReviews: reviews(last: 100) {{ nodes {{ submittedAt author {{ login }} }} }}
   reviewThreads(first: {PREVIEW_THREAD_LIMIT}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ comments(last: 10) {{ nodes {{ body path createdAt author {{ login }} url }} }} }} }}
   commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }}"""
 
@@ -490,12 +491,14 @@ def thread_row(n: dict) -> dict:
 
 
 def pr_unhide_reasons(old: Optional[dict], current: dict, login: str) -> list[str]:
-    """Compare persisted GitHub snapshots; no baseline or unknown login must not unhide."""
-    if not old or not login:
+    """Compare persisted snapshots, requiring an identity only for author signals."""
+    if not old:
         return []
     me = login.casefold()
 
     def changed(field: str) -> bool:
+        if not me:
+            return False
         before = old.get(field) or {}
         for author, timestamp in (current.get(field) or {}).items():
             if author.casefold() != me and _ts(timestamp) and (_ts(timestamp) or 0) > (_ts(before.get(author)) or 0):
@@ -505,9 +508,7 @@ def pr_unhide_reasons(old: Optional[dict], current: dict, login: str) -> list[st
     reasons = []
     if changed("activity"):
         reasons.append("activity")
-    # A decision has no actor in GraphQL. Require a new non-self review rather
-    # than attributing a self review or an unattributed dismissal to somebody else.
-    if old.get("review") != current.get("review") and changed("reviews"):
+    if old.get("review") != current.get("review"):
         reasons.append("review_decision")
     if not old.get("review_requested") and current.get("review_requested"):
         reasons.append("review_requested")
@@ -537,10 +538,11 @@ def pr_row(node: dict) -> Optional[dict]:
         if item and str(item.get("body") or "").strip():
             comments.append({"kind": "conversation", "body": str(item.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": item.get("createdAt"),
                              "author": ((item.get("author") or {}).get("login") or "Unknown"), "url": item.get("url") or ""})
-    for review in ((node.get("reviews") or {}).get("nodes") or []):
+    for review in ((node.get("activityReviews") or node.get("reviews") or {}).get("nodes") or []):
         if review:
             record(review, "submittedAt", activity)
             record(review, "submittedAt", reviews)
+    for review in ((node.get("reviews") or {}).get("nodes") or []):
         if review and str(review.get("body") or "").strip():
             comments.append({"kind": "review", "body": str(review.get("body") or "").strip()[:PREVIEW_BODY_CHARS], "created_at": review.get("submittedAt"),
                              "author": ((review.get("author") or {}).get("login") or "Unknown"), "url": review.get("url") or ""})
