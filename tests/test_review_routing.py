@@ -121,7 +121,7 @@ def test_planning_a_review_only_reads_github_and_never_carries_a_token(env):
     assert plan["target"] == {"type": "profile", "profile": "coding"}
     for forbidden in ("approve", "merge", "request changes", "Never print, copy or write a token"):
         assert forbidden in plan["prompt"]
-    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message", "head"}
+    assert set(plan) == {"ok", "kind", "account", "prompt", "target", "message", "head", "own_repo"}
 
 
 def test_review_only_for_a_pull_request_the_page_lists(env):
@@ -359,7 +359,7 @@ def test_the_page_sends_through_supported_apis_only():
     # Review and Work on comments run detached: no chat opens, nothing navigates, the composer is never used
     for foreground in ("host.composer", "host.newChat(", "host.navigate(PATH"):
         assert foreground not in js.split("function PrActions")[0].split("// Review and agent work")[1], foreground
-    assert js.count("host.openSession(") == 1 and "function openResult" in js  # only the Open result control
+    assert js.count("host.openSession(") == 2 and "function openResult" in js  # Open result, and Review locally
     assert "host.requestProfile(" in js and "'/run-start'" in js
     assert "Work on comments" in js and "`Review as ${target}`" in js
     assert "className: 'agh-review-button'" in js
@@ -717,7 +717,7 @@ def test_choices_come_only_from_settings_and_the_token_login_and_carry_no_creden
     m, book = mirror_with(tmp_path, monkeypatch, conf, pull("outsider"), login="first-user")
     page = json.dumps(service.items(mirror=m)["review"])
     assert "t0ken" not in page and "ghp_" not in page and "github_pat_" not in page
-    assert set(json.loads(page)) == {"default", "accounts"}
+    assert set(json.loads(page)) == {"default", "accounts", "modes"}
     assert all(set(a) == {"id", "kind", "label"} for a in json.loads(page)["accounts"])
     # the choice logic never reads a credential or a file
     src = (ROOT / "service.py").read_text().split("def _accounts")[1].split("def review_plan")[0]
