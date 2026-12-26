@@ -108,6 +108,8 @@ ADDED_COLUMNS = {
                       "checked": "INTEGER NOT NULL DEFAULT 0"},
 }
 
+# Hiding does not rely on the capped thread previews to notice a reply: GitHub submits every thread comment
+# inside a review, so activityReviews carries its author and time however many comments follow it on the thread.
 PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft reviewDecision updatedAt
   author {{ login }} repository {{ nameWithOwner }}
   comments(last: 100) {{ nodes {{ body createdAt author {{ login }} url }} }}

@@ -52,6 +52,15 @@ def test_anything_else_leaves_it_hidden(gh, monkeypatch, change):
     assert not hide_then_poll(gh[1], monkeypatch, node(), node(**change))
 
 
+def test_a_reply_pushed_out_of_the_thread_preview_still_brings_it_back(gh, monkeypatch):
+    own = [{"createdAt": f"2026-12-14T11:{minute:02d}:00Z", "author": {"login": "owner"}, "body": "text"}
+           for minute in range(10)]  # the whole preview window; the colleague's earlier reply is not in it
+    reviews = [{"submittedAt": LATER, "author": {"login": "colleague"}}]
+    reviews += [{"submittedAt": item["createdAt"], "author": item["author"]} for item in own]
+    assert hide_then_poll(gh[1], monkeypatch, node(), node(
+        reviewThreads={"nodes": [{"comments": {"nodes": own}}]}, activityReviews={"nodes": reviews}))
+
+
 def test_hidden_pull_requests_leave_every_count(gh):
     fake, mirror, _ = gh
     fake.notes = [note(2, "other/repo", "PullRequest", "Red", number=5),
