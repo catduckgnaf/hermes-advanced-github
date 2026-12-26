@@ -26,6 +26,7 @@ STALE = 6 * 3600          # an unfinished run nothing has reported on for this l
 UNCONFIRMED = 600         # a run claimed for sending that the gateway never confirmed is closed (Retry keeps its ids)
 KEEP = 7 * 86400          # finished runs are kept this long (the row shows the latest one)
 KEEP_ROWS = 500
+CHAT_KEEP = 90 * 86400    # a local review chat is remembered this long
 ADMISSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
 # Anything that looks like a credential is removed from a reason before it is stored or shown.
 SECRET_RE = re.compile(r"(?i)(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|"
@@ -81,6 +82,8 @@ class Runs:
         if "settled_by" not in have:
             db.execute("ALTER TABLE run ADD COLUMN settled_by TEXT NOT NULL DEFAULT ''")
         db.execute("CREATE INDEX IF NOT EXISTS run_key ON run(key, attempt)")
+        db.execute("CREATE TABLE IF NOT EXISTS chat(key TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT NOT NULL, "
+                   "sent INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL)")
         return db
 
     # ------------------------------------------------------------------ starting
@@ -269,6 +272,51 @@ class Runs:
                     raise
         except (sqlite3.Error, OSError):
             return None
+
+    # ------------------------------------------------------------------ local review chats
+
+    def chat(self, key: str) -> Optional[dict]:
+        """The visible chat opened for this pull request and head, or ``None``."""
+        try:
+            with closing(self._open()) as db:
+                row = db.execute("SELECT profile, session_id, sent FROM chat WHERE key=?", (key,)).fetchone()
+        except (sqlite3.Error, OSError):
+            return None
+        if not row or not core.PROFILE_RE.match(row["profile"]) or not core.SESSION_RE.match(row["session_id"]):
+            return None
+        return {"profile": row["profile"], "session_id": row["session_id"], "sent": bool(row["sent"])}
+
+    def chat_save(self, key: str, profile: str, session_id: str, sent: Optional[bool] = None,
+                  now: Optional[float] = None) -> bool:
+        """Remember the chat. ``sent`` ``True`` claims the one send of the prompt, ``False`` gives the claim back and
+        ``None`` leaves it as it is. ``False`` is answered, and nothing changes, when another chat is already
+        remembered for this key, the send is already claimed or the file cannot be written."""
+        now = time.time() if now is None else now
+        try:
+            with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")   # an error leaves the transaction to be rolled back on close
+                db.execute("DELETE FROM chat WHERE updated_at < ?", (now - CHAT_KEEP,))
+                row = db.execute("SELECT session_id, sent FROM chat WHERE key=?", (key,)).fetchone()
+                if row and (row["session_id"] != session_id or (sent is True and row["sent"])):
+                    db.execute("ROLLBACK")
+                    return False
+                value = int(sent) if sent is not None else (row["sent"] if row else 0)
+                db.execute("INSERT OR REPLACE INTO chat VALUES(?, ?, ?, ?, ?)", (key, profile, session_id, value, now))
+                db.execute("DELETE FROM chat WHERE key NOT IN (SELECT key FROM chat ORDER BY updated_at DESC LIMIT ?)",
+                           (KEEP_ROWS,))
+                db.execute("COMMIT")
+            return True
+        except (sqlite3.Error, OSError):
+            return False
+
+    def chat_forget(self, key: str, session_id: str) -> bool:
+        """Drop the record of a chat that no longer exists (only while it still names that chat)."""
+        try:
+            with closing(self._open()) as db:
+                db.execute("DELETE FROM chat WHERE key=? AND session_id=?", (key, session_id))
+            return True
+        except (sqlite3.Error, OSError):
+            return False
 
     # ------------------------------------------------------------------ reading
 

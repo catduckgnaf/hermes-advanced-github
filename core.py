@@ -56,10 +56,14 @@ DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ign
             # offered too. Empty means "none configured": the token's own login is then the only choice.
             "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
             "merge_method": "squash",
+            # Which review buttons a pull request row has, for your own repositories and for everyone else's:
+            # ``post`` (a background review that posts), ``local`` (a review in a chat) or ``both``.
+            "own_repo_review": "post", "outside_repo_review": "post",
             # Optional per repository automation, all off until a repository is listed (see ``auto_config``).
             "auto_repos": "", "auto_paused": "", "auto_work_rounds": 3, "auto_review_released": "",
             # Optional external source; disabled unless both URLs are configured and this profile has GITEA_TOKEN.
             "gitea_api_url": "", "gitea_web_url": ""}
+REVIEW_MODES = ("post", "local", "both")
 AUTO_STEPS = ("review", "own-review", "work", "merge")
 AUTO_STALE = 600       # seconds before an interrupted claim may be taken again (nothing is sent before a claim settles)
 AUTO_RETRY = 300       # seconds before a failed action is tried again
@@ -226,6 +230,15 @@ def profile_setting(conf: dict, key: str) -> str:
     """A profile name from the settings, or the default when it is not a valid profile id."""
     value = str(conf.get(key) or "").strip()
     return value if PROFILE_RE.match(value) else str(DEFAULTS[key])
+
+
+def review_modes(conf: dict) -> dict:
+    """``{"own": mode, "outside": mode}`` for the review buttons; anything unknown is the default, ``post``."""
+    def one(key: str) -> str:
+        value = str(conf.get(key) or "").strip().lower()
+        return value if value in REVIEW_MODES else str(DEFAULTS[key])
+
+    return {"own": one("own_repo_review"), "outside": one("outside_repo_review")}
 
 
 def review_account(conf: dict) -> str:
@@ -1212,6 +1225,13 @@ class Mirror:
         r = self.db.execute("SELECT * FROM pr WHERE key=?", (f"{repo}#{number}",)).fetchone()
         return dict(r) if r and not is_ignored_repo(self.conf, repo) else None
 
+    def own_repo(self, row: dict) -> bool:
+        """Whether a mirrored pull request is in one of your repositories: the owner search found it
+        (``in_my_repos``, which leaves out the ones you opened) or the repository is under the signed-in login.
+        Never decided by who opened it. Unknown is "not yours"."""
+        login = (self.meta("login") or "").lower()
+        return bool(row.get("in_my_repos")) or bool(login) and str(row.get("repo") or "").split("/", 1)[0].lower() == login
+
     def live_pr(self, repo: str, number: int) -> tuple[str, str]:
         """The pull request's state on GitHub right now (``open`` or ``closed``; a merged one is ``closed``, ``""``
         when GitHub did not say) and its current head commit (``""`` when not a full commit id). One read."""
@@ -1341,6 +1361,7 @@ class Mirror:
                 d["pr"]["hidden"] = bool(pr.get("hidden"))
                 d["pr"]["mine"] = bool(pr.get("mine"))
                 d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
+                d["pr"]["own_repo"] = self.own_repo(pr)
             key = gitea_pr_key(d)
             if key:  # only what hiding needs: the mirror holds no state or CI for a Gitea pull request
                 d["pr"] = {"key": key, "repo": d["repo"], "number": int(key.rpartition("#")[2]), "hidden": key in hidden}
@@ -1363,6 +1384,7 @@ class Mirror:
         for r in rows:
             r["draft"] = bool(r["draft"])
             r["hidden"] = r["key"] in hidden
+            r["own_repo"] = self.own_repo(r)
         theirs = lambda r: r["repo"].split("/", 1)[0].lower() != login
         return {"maintainer": [r for r in rows if r["mine"] and theirs(r) and not r["draft"] and r["review"] not in SETTLED],
                 "my_repos": [r for r in rows if r["in_my_repos"]],

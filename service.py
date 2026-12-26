@@ -52,7 +52,8 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
         category = category if category in core.CATEGORIES else "all"
         return {**m.counts(), **m.status(), "view": view, "category": category,
                 "categories": [{"id": k, "label": v} for k, v in core.CATEGORIES.items()],
-                "review": _accounts(m), "auto": auto.status(m), "runs": _runs(runs).latest(),
+                "review": {**_accounts(m), "modes": core.review_modes(m.conf)}, "auto": auto.status(m),
+                "runs": _runs(runs).latest(),
                 "threads": m.threads("all" if view == "all" else "unread", category),
                 "pull_requests": m.pull_requests()}
     finally:
@@ -154,6 +155,20 @@ REVIEW_HOW = {
     "current": ("Use the GitHub login the gh CLI already has in this profile. First check that it is {account}; if it "
                 "is not, post nothing and say so."),
 }
+# A review you read and discuss in a chat. Built here so the page never writes a prompt. The "write nothing to
+# GitHub" rule is an instruction to the agent, not a block on its tools.
+LOCAL_REVIEW_PROMPT = (
+    "Review pull request {repo}#{number} ({url}) locally, here in this chat. Review commit {head} and say so if the "
+    "pull request has moved past it. This review stays in this chat: write nothing to GitHub. Do not post a review, "
+    "comment or reaction, do not approve or request changes, do not reply to, resolve or change a thread, do not "
+    "edit or mark the pull request, and do not push or merge. Do not start a background or scheduled review. Read "
+    "the diff and files at that commit without running the pull request's code: use read-only requests (for example "
+    "the GitHub compare and contents APIs through gh api, with ref={head}) or git show on fetched objects, do not "
+    "check the branch out, and do not build, test, install or execute anything from it. If this profile's review "
+    "procedure has a mode that does not post, you may use it; otherwise review it yourself. Answer with a short "
+    "summary, then the blocking findings, then the smaller ones, each with its file and line, and stay for my "
+    "questions. Only if I later ask you in this chat to post something: show me the exact text first, ask which "
+    "GitHub account to use, and post only that text as that account after I say yes." + UNTRUSTED)
 AGENT_PROMPT = (
     "Work on the comments and review findings on pull request {repo}#{number} ({url}). Read the latest review on the "
     "current head and every unresolved thread, check each finding against the code, fix the valid ones with a test "
@@ -249,6 +264,7 @@ def review_plan(repo: Any, number: Any, account: Optional[str] = None, mirror: O
         prompt = REVIEW_PROMPT.format(repo=repo, number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}",
                                       account=chosen["id"], how=REVIEW_HOW[chosen["kind"]].format(account=chosen["id"]))
         return {"ok": True, "kind": "review", "account": chosen["id"], "prompt": prompt, "head": pr["head"],
+                "own_repo": m.own_repo(pr),
                 "target": {"type": "profile", "profile": profile},
                 "message": f"Review as {chosen['id']} sent to {profile}." + (f" {note}" if note else "")}
     finally:
@@ -301,11 +317,12 @@ def _runs(runs: Optional[runbook.Runs]) -> runbook.Runs:
 
 def run_start(action: Any, repo: Any, number: Any, account: Optional[str] = None, retry: Any = False,
               mirror: Optional[core.Mirror] = None, origins: Optional[core.Origins] = None,
-              runs: Optional[runbook.Runs] = None) -> dict:
+              runs: Optional[runbook.Runs] = None, confirmed: Any = False) -> dict:
     """Plan the action (same account choice, self-review refusal and routing as before), then open its run for the
     pull request's live head. ``started`` is true only for a new run: that caller sends the returned plan. An
     active run, or one already completed for this head, answers with that run and nothing to send. A failed or
-    cancelled run is started again only with ``retry``."""
+    cancelled run is started again only with ``retry``. A review posted on a repository that is not yours also
+    needs ``confirmed``, which the page sets from a dialog naming the repository."""
     if action not in runbook.ACTIONS:
         return {"ok": False, "message": "Not an action."}
     planner = review_plan if action == "review" else agent_plan
@@ -316,6 +333,8 @@ def run_start(action: Any, repo: Any, number: Any, account: Optional[str] = None
     head = plan.get("head") or ""
     if not core.HEAD_RE.match(head):
         return {"ok": False, "message": "Could not read the pull request's current commit from GitHub."}
+    if action == "review" and not plan.get("own_repo") and confirmed is not True:
+        return {"ok": False, "message": f"{repo} is not your repository, so posting a review there needs your confirmation."}
     how, row = _runs(runs).start(action, repo, int(number), head, plan.get("account", ""), retry=retry is True)
     if how == "error" or not row:
         return {"ok": False, "message": "The run record could not be written, so nothing was started."}
@@ -326,6 +345,55 @@ def run_start(action: Any, repo: Any, number: Any, account: Optional[str] = None
     note = {"active": "Already running for this commit.", "done": "Already completed for this commit.",
             "retry": "That run did not finish. Use Retry to start it again."}[how]
     return {"ok": how != "retry", "started": False, "run": run, "message": note}
+
+
+# --------------------------------------------------------------------------- local review in a chat
+#
+# The page opens a visible chat in ``review_profile`` and submits the prompt built here. One chat per pull request
+# and head is remembered, so a second click reopens it and a new commit gets a new one. Automation never comes here.
+
+def _chat_key(repo: str, number: int, head: str) -> str:
+    return runbook.key_of("local", repo, number, head)
+
+
+def local_review(repo: Any, number: Any, mirror: Optional[core.Mirror] = None,
+                 runs: Optional[runbook.Runs] = None) -> dict:
+    """What the page needs to open (or reopen) the chat for the pull request's live head. No reviewer login is
+    involved, so it works for a pull request you opened. Nothing is sent or written to GitHub here."""
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        pr, why = _open_pr(m, repo, number)
+        if not pr:
+            return {"ok": False, "message": why}
+        head, n = pr.get("head") or "", int(pr["number"])
+        if not core.HEAD_RE.match(head):
+            return {"ok": False, "message": "Could not read the pull request's current commit from GitHub."}
+        known = _runs(runs).chat(_chat_key(repo, n, head)) or {}
+        tail = f"#{n} {head[:7]}"   # the title carries the head: a gateway may reopen a chat by its title
+        return {"ok": True, "head": head,
+                "profile": known.get("profile") or core.profile_setting(m.conf, "review_profile"),
+                "title": f"Local review {repo}"[:100 - len(tail)] + tail,
+                "prompt": LOCAL_REVIEW_PROMPT.format(repo=repo, number=n, head=head,
+                                                     url=f"https://github.com/{repo}/pull/{n}"),
+                "session_id": known.get("session_id", ""), "sent": known.get("sent", False)}
+    finally:
+        if own:
+            m.close()
+
+
+def local_review_record(repo: Any, number: Any, head: Any, profile: Any, session_id: Any, sent: Any = None,
+                        forget: Any = False, runs: Optional[runbook.Runs] = None) -> dict:
+    """Remember (or, for a deleted chat, forget) the chat of one pull request and head. Ids only."""
+    if not (isinstance(repo, str) and core.REPO_RE.match(repo) and isinstance(number, int) and number > 0
+            and isinstance(head, str) and core.HEAD_RE.match(head)
+            and isinstance(profile, str) and core.PROFILE_RE.match(profile)
+            and isinstance(session_id, str) and core.SESSION_RE.match(session_id)):
+        return {"ok": False, "message": "Not a review chat."}
+    book, key = _runs(runs), _chat_key(repo, number, head)
+    done = (book.chat_forget(key, session_id) if forget is True
+            else book.chat_save(key, profile, session_id, sent if isinstance(sent, bool) else None))
+    return {"ok": done, "message": "" if done else "The chat could not be remembered, or another window already has it."}
 
 
 def run_report(run_id: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,
@@ -471,6 +539,7 @@ def settings_view() -> dict:
     except Exception as exc:
         return {"ok": False, "message": f"settings unavailable: {exc}"}
     return {"ok": True, "token_set": bool(core.env_token()), "mirror": where,
+            "profile": core.profile_name(), "review_modes": core.review_modes(conf),
             "fields": [{"key": k, "label": v, "value": conf.get(k)} for k, v in LABELS.items()]}
 
 

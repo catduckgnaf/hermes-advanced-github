@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- **Review locally.** A new row action opens a visible chat in the review profile and reviews the pull request there: summary, blocking findings, then smaller ones, each with file and line, and you can ask follow-ups. The prompt is built by the backend, pins the head commit and tells the agent to write nothing to GitHub. The same commit reopens its chat; a new commit gets a new one.
+- Two settings, one for your own repositories and one for repositories you do not own, each **Post in background** (default, as before), **Review locally** or **Both buttons**. They are on the plugin's Settings page and in Hermes' plugin form.
+- On a repository you do not own, the posting button reads **Post review as <login>** and asks for confirmation naming the repository.
+
 ## 0.3.1
 
 - **Hide a pull request.** A Hide button on each pull request row in PRs waiting, PRs CI failing and PRs CI green, and **Hide all shown** beside the repository filter, with Undo. Hidden pull requests leave the list and the counts; All shows them dimmed with Unhide. Nothing changes on GitHub or Gitea.

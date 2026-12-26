@@ -183,8 +183,96 @@ function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visi
         onClick: () => send('mute'), children: 'Unsubscribe' })
     ] }),
     t.pr && t.pr.state === 'open' && t.pr.repo && jsx(PrActions, { ctx, review, runs: runs?.[`${t.pr.repo}#${t.pr.number}`],
-      pr: { repo: t.pr.repo, number: t.pr.number, author: t.pr.author, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos } })
+      pr: { repo: t.pr.repo, number: t.pr.number, author: t.pr.author, mine: !!t.pr.mine, in_my_repos: !!t.pr.in_my_repos,
+        own_repo: !!t.pr.own_repo } })
   ] })
+}
+
+// Review locally: a visible chat in the review profile that you can read and talk to. The server builds the prompt;
+// this opens the chat, submits it once and remembers the chat for that head. Nothing here writes to GitHub.
+const COMPOSER_TRIES = 20
+const opening = new Set()
+
+// The profile on the connection this page's backend is on; the same profile name can exist on another machine.
+async function hereRoute(profile) {
+  const id = host.state?.connectionId?.get?.()
+  if (id && typeof host.profileRoutes === 'function') {
+    const here = ((await host.profileRoutes()) || []).find(r => r.connectionId === id && (r.targetProfile || r.profile) === profile)
+    if (here) return here
+  }
+  return routeFor(profile)
+}
+
+async function localChat(ctx, base) {
+  const res = await ctx.rest('/local-review', { method: 'POST', body: base })
+  if (!res?.ok) {
+    host.notify({ kind: 'info', message: res?.message || 'Nothing was started.' })
+    return false
+  }
+  const route = await hereRoute(res.profile)
+  const release = await hold(route)
+  try {
+    const record = extra => ctx.rest('/local-review-record', { method: 'POST',
+      body: { ...base, head: res.head, profile: res.profile, ...extra } }).catch(() => null)
+    // Nothing is sent unless it is remembered first: an unremembered chat would be reviewed again on the next click.
+    const remember = async extra => {
+      const saved = await record(extra)
+      if (!saved?.ok) throw new Error(saved?.message || 'The chat could not be remembered, so nothing was sent.')
+    }
+    let id = res.session_id
+    if (id) {
+      try {
+        await ask(route, res.profile, 'session.resume', { session_id: id, omit_messages: true })
+      } catch (err) {
+        // Only a chat the gateway says is gone is replaced; any other failure keeps it, so it is never doubled.
+        if (!/session not found|^not_found$/i.test(err?.message || '')) throw err
+        await record({ session_id: id, forget: true })
+        id = ''
+      }
+    }
+    const sent = Boolean(id) && res.sent
+    if (!id) {
+      // No source: the gateway's own default keeps the chat in the session list on every supported version.
+      const made = await ask(route, res.profile, 'session.create', { hidden: false, title: res.title })
+      id = made?.stored_session_id || made?.session_id
+      if (!id) throw new Error('the gateway did not return a session')
+      await remember({ session_id: id })
+    }
+    // A click on Review locally is a navigation: resume even over a cached view. No history is required, so a chat
+    // whose first turn never landed still opens instead of timing out.
+    await host.openSession(id, { profile: res.profile, awaitHydration: true, expectHistory: false, forceResume: sent })
+    if (sent) return true
+    await wait(ctx, 300)
+    await remember({ session_id: id, sent: true })   // claims the one send, also against another window
+    for (let n = 0; n < COMPOSER_TRIES; n++) {
+      if (n) await wait(ctx, 150)
+      if (host.composer.submit(id, res.prompt)) return true
+    }
+    await record({ session_id: id, sent: false })    // not taken: the next click may send it
+    host.notify({ kind: 'error', message: `A chat is open in ${res.profile}, but its message box did not answer. Click Review locally again.` })
+    return false
+  } finally {
+    release()
+  }
+}
+
+// One at a time per pull request, so a double click opens one chat. Never throws.
+async function openLocalReview(ctx, base) {
+  const key = `${base.repo}#${base.number}`
+  if (opening.has(key)) return false
+  opening.add(key)
+  try {
+    if (typeof host.openSession !== 'function' || !host.composer) {
+      host.notify({ kind: 'error', message: 'This version of Hermes cannot open and submit a review chat.' })
+      return false
+    }
+    return await localChat(ctx, base)
+  } catch (err) {
+    host.notify({ kind: 'error', message: `Could not open the local review: ${err?.message || 'no answer'}` })
+    return false
+  } finally {
+    opening.delete(key)
+  }
 }
 
 // Review and agent work for an open pull request. The backend plans (which account, which session or profile,
@@ -505,7 +593,7 @@ function RunStatus({ ctx, run, retry }) {
       children: 'Cancel' }),
     run.active && run.cancel_requested && jsx('span', { className: 'agh-ok', children: 'Cancelling' }),
     over && run.session_id && jsx(Button, { size: 'sm', variant: 'outline', onClick: () => openResult(run), children: 'Open result' }),
-    over && run.state !== 'completed' && jsx(Button, { size: 'sm', variant: 'ghost', onClick: retry, children: 'Retry' })
+    over && run.state !== 'completed' && retry && jsx(Button, { size: 'sm', variant: 'ghost', onClick: retry, children: 'Retry' })
   ] })
 }
 
@@ -534,6 +622,7 @@ function PrActions({ ctx, pr, review, runs }) {
   const [override, setOverride] = useState('')
   const [busy, setBusy] = useState(false)
   const [merge, setMerge] = useState(null)
+  const [posting, setPosting] = useState(null)   // a posted review waiting for its confirmation
   const auto = defaultReviewer(review, eligible)
   const asked = eligible.some(a => a.id === override) ? override : ''
   const target = asked || auto?.id || ''
@@ -547,6 +636,32 @@ function PrActions({ ctx, pr, review, runs }) {
     }
   }
   const mine = runs || {}
+  // Which buttons: the setting for your own repositories or for everyone else's (the server says which this is).
+  const outside = !pr.own_repo
+  const mode = review?.modes?.[outside ? 'outside' : 'own'] || 'post'
+  // A review posted where you are only a guest says so and is confirmed first, whatever the setting.
+  const post = (extra, after) => (outside ? setPosting({ extra, after }) : void run('review', extra, after))
+  const reviewLocally = async () => {
+    setBusy(true)
+    try {
+      await openLocalReview(ctx, base)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const postLabel = outside ? (target ? `Post review as ${target}` : 'Post review') : target ? `Review as ${target}` : 'Review'
+  const localButton = mode !== 'post' && jsx(Button, { size: 'sm', className: 'agh-review-button', variant: 'outline', disabled: busy,
+    title: 'Open a chat in the review profile and review this pull request there. Nothing is posted to GitHub.',
+    onClick: reviewLocally, children: 'Review locally' }, 'local')
+  const postButtons = mode !== 'local' && [
+    jsx(Button, { size: 'sm', className: 'agh-review-button', variant: 'outline', disabled: busy || !eligible.length || !!mine.review?.active,
+      title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
+        : target ? `Ask for one review as ${target}, posted to GitHub. Nothing is posted until the agent does it.` : 'Choose which account reviews',
+      onClick: () => (target ? post(asked ? { account: asked } : {}, () => setPicking(false)) : setPicking(true)),
+      children: postLabel }, 'post'),
+    eligible.length > 1 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, 'aria-expanded': picking,
+      title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'Review as…' }, 'as')
+  ]
   // Merge: read the live gates first; the dialog opens only when they all hold, and the merge call carries the
   // exact head that was checked plus the confirmation.
   const startMerge = async () => {
@@ -571,24 +686,21 @@ function PrActions({ ctx, pr, review, runs }) {
     queryClient.invalidateQueries({ queryKey: KEY })
   }
   return jsxs('div', { className: 'agh-actions', children: [
-    jsx(Button, { size: 'sm', className: 'agh-review-button', variant: 'outline', disabled: busy || !eligible.length || !!mine.review?.active,
-      title: !eligible.length ? 'No configured account can review this pull request (the one account that could has opened it)'
-        : target ? `Ask for one review as ${target}. Nothing is posted until the agent does it.` : 'Choose which account reviews',
-      onClick: () => (target ? run('review', asked ? { account: asked } : {}, () => setPicking(false))
-        : setPicking(true)),
-      children: target ? `Review as ${target}` : 'Review' }),
-    eligible.length > 1 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, 'aria-expanded': picking,
-      title: 'Review this pull request as a different account', onClick: () => setPicking(v => !v), children: 'Review as…' }),
+    outside && mode === 'both' ? [localButton, postButtons] : [postButtons, localButton],
     pr.mine && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy || !!mine.work?.active,
       title: 'Have the agent that opened it (or the fallback profile) work on its comments and review findings, in the background',
       onClick: () => run('work', {}), children: 'Work on comments' }),
     (pr.mine || pr.in_my_repos) && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
       title: 'Merge it, only when CI is green on its current head, it is approved and nothing is unresolved',
       onClick: startMerge, children: 'Merge' }),
-    mine.review && jsx(RunStatus, { ctx, run: mine.review, retry: () => run('review', { ...(asked ? { account: asked } : {}), retry: true }) }),
+    mine.review && jsx(RunStatus, { ctx, run: mine.review,       retry: mode === 'local' ? null : () => post({ ...(asked ? { account: asked } : {}), retry: true }) }),
     mine.work && jsx(RunStatus, { ctx, run: mine.work, retry: () => run('work', { retry: true }) }),
-    picking && eligible.length > 1 && jsx(SegmentedControl, { value: target, onChange: id => { setOverride(id) },
+    mode !== 'local' && picking && eligible.length > 1 && jsx(SegmentedControl, { value: target, onChange: id => { setOverride(id) },
       options: eligible.map(a => ({ id: a.id, label: a.id })) }),
+    posting && jsx(ConfirmDialog, { open: true, onClose: () => setPosting(null),
+      onConfirm: () => { void run('review', { ...posting.extra, confirmed: true }, posting.after) },
+      title: `Post a review on ${pr.repo}#${pr.number}?`, confirmLabel: target ? `Post as ${target}` : 'Post review',
+      description: `${pr.repo} is not your repository. The review is posted to GitHub${target ? ` as ${target}` : ''}, where others can see it.` }),
     merge && jsx(ConfirmDialog, { open: true, destructive: true, onClose: () => setMerge(null), onConfirm: confirmMerge,
       title: `Merge ${pr.repo}#${pr.number}?`, confirmLabel: `Merge (${merge.method})`, busyLabel: 'Merging',
       description: `${merge.title} into ${merge.base || 'the base branch'}, at ${merge.head.slice(0, 8)}. ` +
@@ -615,7 +727,8 @@ function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy }
     jsx(CommentPanel, { ctx, repo: pr.repo, number: pr.number, preview: (() => {
       try { return JSON.parse(pr.comments || '[]')[0] || null } catch { return null }
     })() }),
-    pr.state === 'open' && jsx(PrActions, { ctx, review, runs: runs?.[`${pr.repo}#${pr.number}`], pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos } })
+    pr.state === 'open' && jsx(PrActions, { ctx, review, runs: runs?.[`${pr.repo}#${pr.number}`], pr: { repo: pr.repo, number: pr.number, author: pr.author, mine: !!pr.mine, in_my_repos: !!pr.in_my_repos,
+      own_repo: !!pr.own_repo } })
   ] })
 }
 
@@ -866,6 +979,19 @@ function wantsPopup(t, mode) {
 }
 const popupFor = (t, mode, pref, state) => !suppressedByInbox(pref, state) && wantsPopup(t, mode)
 
+const REVIEW_MODES = [{ id: 'post', label: 'Post in background' }, { id: 'local', label: 'Review locally' },
+  { id: 'both', label: 'Both buttons' }]
+const REVIEW_KEYS = { own: 'own_repo_review', outside: 'outside_repo_review' }
+
+// The two review choices are profile settings. They are written through Hermes' own plugin settings call (the one its
+// plugin form uses), for the profile the backend answered for.
+async function saveReviewModes(profile, changed) {
+  const route = await hereRoute(profile)
+  const values = Object.fromEntries(Object.entries(changed).map(([k, v]) => [REVIEW_KEYS[k], v]))
+  const res = await ask(route, profile, 'plugins.manage', { action: 'settings', key: ID, values })
+  if (!res?.ok) throw new Error('Hermes did not save them.')
+}
+
 const INBOX_NOTE = {
   on: 'Advanced Inbox is on in this app.',
   off: 'Advanced Inbox is not on in this app.',
@@ -873,7 +999,8 @@ const INBOX_NOTE = {
 }
 
 // One settings form, as its own screen in the page (Back, Save, Cancel) and under Settings ▸ Plugins (Save,
-// Cancel). Nothing is written until Save. The token and the profile's polling settings are not edited here: the
+// Cancel). Nothing is written until Save. The two review choices are the only profile settings edited here; the
+// token and the polling settings are not: the
 // token goes through Hermes' own secure Set flow, so this only shows whether it is set.
 function SettingsForm({ ctx, onClose }) {
   const saved = { popups: useValue($popups), inboxPopups: useValue($inboxPopups) }
@@ -881,15 +1008,38 @@ function SettingsForm({ ctx, onClose }) {
   const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => ctx.rest('/settings') })
   const [draft, setDraft] = useState(saved)
   const [confirmBack, setConfirmBack] = useState(false)
+  const [modes, setModes] = useState({})   // unsaved review choices only
+  const [saving, setSaving] = useState(false)
   const data = query.data
-  const dirty = settingsDirty(draft, saved)
+  const stored = data?.review_modes
+  const changed = Object.fromEntries(Object.entries(modes).filter(([k, v]) => stored && stored[k] !== v))
+  const profileDirty = Object.keys(changed).length > 0
+  const dirty = settingsDirty(draft, saved) || profileDirty
   const close = () => { if (onClose) onClose() }
-  const cancel = () => { setDraft(saved); setConfirmBack(false); close() }
-  const save = () => {
+  const cancel = () => { setDraft(saved); setModes({}); setConfirmBack(false); close() }
+  const done = () => {
     saveSettings(ctx, draft)
     host.notify({ kind: 'info', message: 'Advanced GitHub settings saved.' })
     close()
   }
+  const save = async () => {
+    if (!profileDirty) return done()
+    setSaving(true)
+    try {
+      await saveReviewModes(data.profile, changed)
+      await Promise.all([queryClient.invalidateQueries({ queryKey: SETTINGS_KEY }), queryClient.invalidateQueries({ queryKey: KEY })])
+      setModes({})
+      done()
+    } catch (err) {
+      host.notify({ kind: 'error', message: `The review settings were not saved: ${err?.message || 'no answer'} Use Edit in Settings.` })
+    } finally {
+      setSaving(false)
+    }
+  }
+  const pick = (key, label) => jsxs('div', { children: [
+    jsx('p', { children: label }),
+    jsx(SegmentedControl, { value: modes[key] ?? stored[key], options: REVIEW_MODES, onChange: id => setModes(m => ({ ...m, [key]: id })) })
+  ] })
   const show = v => (v === true ? 'On' : v === false ? 'Off' : String(v ?? ''))
   return jsxs('div', { className: 'agh-settings', children: [
     jsxs('div', { className: 'agh-bar', children: [
@@ -907,8 +1057,13 @@ function SettingsForm({ ctx, onClose }) {
     jsx(SegmentedControl, { value: draft.inboxPopups, options: INBOX_PREFS, onChange: id => setDraft(d => ({ ...d, inboxPopups: id })) }),
     jsx('p', { className: 'agh-ok', children: `${INBOX_NOTE[inbox] || INBOX_NOTE.unknown} With these choices GitHub pop-ups are ` +
       `${draft.popups === 'off' || suppressedByInbox(draft.inboxPopups, inbox) ? 'not shown' : 'shown'}.` }),
+    stored && jsx('h3', { children: 'Reviews (this profile)' }),
+    stored && jsx('p', { children: 'Post in background: a hidden review that posts to GitHub. Review locally: a chat you can read and ' +
+      'talk to, told to write nothing to GitHub. A review posted on a repository you do not own always asks first.' }),
+    stored && pick('own', 'Your own repositories'),
+    stored && pick('outside', 'Repositories you do not own'),
     jsx('h3', { children: 'Account and polling (this profile)' }),
-    jsx('p', { children: "These settings and the GitHub token belong to this Hermes profile and are shown read-only here. Use Edit in Settings to update them in Hermes' plugin form." }),
+    jsx('p', { children: "The GitHub token and the settings below belong to this Hermes profile and are shown read-only here. Use Edit in Settings to update them in Hermes' plugin form." }),
     query.isError || (data && !data.ok)
       ? jsx('p', { children: data?.message || 'Settings unavailable: the backend did not answer for this profile.' })
       : !data ? jsx(GlyphSpinner, { ariaLabel: 'Loading settings' })
@@ -921,7 +1076,7 @@ function SettingsForm({ ctx, onClose }) {
       title: dirty ? 'Save or cancel your changes first' : "Set the token and the profile's settings in Hermes' own form",
       onClick: () => host.navigate(pluginSettingsHref(ID)), children: 'Edit in Settings' }),
     jsxs('div', { className: 'agh-save', children: [
-      jsx(Button, { size: 'sm', disabled: !dirty, onClick: save, children: 'Save' }),
+      jsx(Button, { size: 'sm', disabled: !dirty || saving, onClick: save, children: 'Save' }),
       jsx(Button, { size: 'sm', variant: 'ghost', onClick: cancel, children: 'Cancel' }),
       dirty && jsx('span', { className: 'agh-ok', children: 'Unsaved changes' })
     ] }),
