@@ -14,6 +14,7 @@ def test_existing_database_migrates_without_dropping_rows(tmp_path):
     m = core.Mirror(path=tmp_path, conf={})
     assert m.db.execute('SELECT key FROM pr').fetchone()[0] == 'a/b#1'
     assert 'unhide_snapshot' in {r[1] for r in m.db.execute('PRAGMA table_info(pr)')}
+    assert 'snapshot' in {r[1] for r in m.db.execute('PRAGMA table_info(pr_visibility)')}
     m.close()
 
 

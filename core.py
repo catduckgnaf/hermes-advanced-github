@@ -645,6 +645,9 @@ class Mirror:
             columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr)")}
             if "unhide_snapshot" not in columns:
                 self.db.execute("ALTER TABLE pr ADD COLUMN unhide_snapshot TEXT NOT NULL DEFAULT '{}'")
+            visibility_columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr_visibility)")}
+            if "snapshot" not in visibility_columns:
+                self.db.execute("ALTER TABLE pr_visibility ADD COLUMN snapshot TEXT NOT NULL DEFAULT '{}'")
             self.set_meta(schema=SCHEMA_VERSION)
             self.db.execute("COMMIT")
         except BaseException:
@@ -1002,10 +1005,21 @@ class Mirror:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for key in dict.fromkeys(keys):
-                if not isinstance(key, str) or not self.db.execute("SELECT 1 FROM pr WHERE key=?", (key,)).fetchone():
+                if not isinstance(key, str):
+                    continue
+                row = self.db.execute("SELECT unhide_snapshot, ci, review, review_requested FROM pr WHERE key=?", (key,)).fetchone()
+                if not row:
                     continue
                 if hidden:
-                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key) VALUES(?)", (key,)).rowcount
+                    try:
+                        snapshot = json.loads(row["unhide_snapshot"] or "{}")
+                        if not isinstance(snapshot, dict):
+                            snapshot = {}
+                    except (ValueError, TypeError):
+                        snapshot = {}
+                    snapshot.update({field: row[field] for field in ("ci", "review", "review_requested")})
+                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot) VALUES(?, ?)",
+                                            (key, json.dumps(snapshot))).rowcount
                 else:
                     count = self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,)).rowcount
                 if count:
