@@ -818,6 +818,15 @@ class Mirror:
 
     def _poll_prs(self, now: float) -> None:
         """State, CI and review for the inbox's pull requests and the owner's open ones, in batches."""
+        # Fence overlapping polls across all processes sharing this mirror.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            poll_generation = int(self.meta("pr_poll_generation") or 0) + 1
+            self.set_meta(pr_poll_generation=poll_generation)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
         wanted = []
         for r in self.db.execute("SELECT api_url FROM thread WHERE type='PullRequest'"):
             m = PR_API_RE.match(r["api_url"] or "")
@@ -837,7 +846,7 @@ class Mirror:
         found: dict[str, dict] = {}
         # A hide made during network I/O has a newer baseline than this poll.
         visibility_at_start = {r["key"]: r["generation"] for r in self.db.execute("SELECT key, generation FROM pr_visibility")}
-        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at, unhide_snapshot FROM pr")}
+        previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr")}
         completed: dict[str, dict] = {}
         login = self.meta("login")
         open_prs = "is:pr is:open archived:false"
@@ -937,8 +946,14 @@ class Mirror:
                     row = prepare_pr(node)
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
+        # A null GraphQL result can mean temporarily inaccessible data, not a
+        # confirmed close. Keep hidden rows eligible for future polls.
+        for key in hidden_groups:
+            if key not in found and key in previous_prs:
+                found[key] = previous_prs[key]
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
-        self._replace("pr", rows, visibility_at_start=visibility_at_start)
+        if not self._replace("pr", rows, visibility_at_start=visibility_at_start, poll_generation=poll_generation):
+            return
         self.set_meta(prs_at=now)
         try:
             self._poll_issue_previews()
@@ -971,10 +986,16 @@ class Mirror:
                 self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
                                 (json.dumps(preview) if body else "", updated_at, thread_id))
 
-    def _replace(self, table: str, rows: list[dict], *, visibility_at_start: Optional[dict] = None) -> None:
+    def _replace(self, table: str, rows: list[dict], *, visibility_at_start: Optional[dict] = None,
+                 poll_generation: Optional[int] = None) -> bool:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if table == "pr":
+                if poll_generation is not None:
+                    if poll_generation < int(self.meta("pr_poll_committed") or 0):
+                        self.db.execute("COMMIT")
+                        return False
+                    self.set_meta(pr_poll_committed=poll_generation)
                 visibility = {r["key"]: (r["snapshot"], r["generation"]) for r in self.db.execute("SELECT key, snapshot, generation FROM pr_visibility")}
                 hidden = {key: value[0] for key, value in visibility.items()}
                 if visibility_at_start is not None:
@@ -1012,6 +1033,7 @@ class Mirror:
                 self.db.execute(f"INSERT OR REPLACE INTO {table}({', '.join(r)}) VALUES({', '.join('?' * len(r))})",
                                 tuple(r.values()))
             self.db.execute("COMMIT")
+            return True
         except BaseException:
             self.db.execute("ROLLBACK")
             raise

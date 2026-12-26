@@ -190,6 +190,41 @@ def test_hidden_pr_cleanup_when_closed_outside_search_window(gh, monkeypatch, st
     assert "sample/app#7" not in mirror.hidden_pr_keys()
 
 
+def test_older_overlapping_poll_cannot_replace_newer_poll(gh, monkeypatch):
+    _, mirror, _ = gh
+    old = pr_node("sample/app", 7, "Invented request")
+    old["reviewDecision"] = "REVIEW_REQUIRED"
+    newer = pr_node("sample/app", 7, "Invented request")
+    newer["reviewDecision"] = "APPROVED"
+    def newer_result(query, variables):
+        return {"mine": {"nodes": [newer]}}
+    def older_result(query, variables):
+        monkeypatch.setattr(mirror, "_graphql", newer_result)
+        mirror._poll_prs(2)
+        return {"mine": {"nodes": [old]}}
+    monkeypatch.setattr(mirror, "_graphql", older_result)
+    mirror._poll_prs(1)
+    assert mirror.pr_row("sample/app", 7)["review"] == "approved"
+
+
+def test_hidden_pr_survives_inaccessible_poll_and_recovers(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    old = core.pr_row(node)
+    old["mine"] = 1
+    mirror._replace("pr", [old])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"t0": None})
+    mirror._poll_prs(1)
+    assert mirror.pr_row("sample/app", 7)["mine"] == 1
+    assert "sample/app#7" in mirror.hidden_pr_keys()
+    node["reviewDecision"] = "CHANGES_REQUESTED"
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"t0": {"pullRequest": node}})
+    mirror._poll_prs(2)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+
+
 def test_hidden_pr_outside_search_window_unhides_on_review_request(gh, monkeypatch):
     _, mirror, _ = gh
     mirror.set_meta(login="owner")
