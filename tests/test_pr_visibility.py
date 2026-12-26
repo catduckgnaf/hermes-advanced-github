@@ -16,6 +16,30 @@ def test_existing_database_migrates_without_dropping_rows(tmp_path):
     m.close()
 
 
+def test_shared_mirror_migration_checks_columns_under_write_lock(tmp_path, monkeypatch):
+    db = sqlite3.connect(tmp_path / 'github.db')
+    db.executescript(core.SCHEMA.replace(", unhide_snapshot TEXT NOT NULL DEFAULT '{}'", ''))
+    db.close()
+    connect = sqlite3.connect
+    checked = []
+
+    class CheckingConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == 'PRAGMA table_info(pr)':
+                checked.append(self.in_transaction)
+            return super().execute(sql, *args, **kwargs)
+
+    def checked_connect(*args, **kwargs):
+        return connect(*args, factory=CheckingConnection, **kwargs)
+
+    monkeypatch.setattr(core.sqlite3, 'connect', checked_connect)
+    first = core.Mirror(path=tmp_path, conf={})
+    second = core.Mirror(path=tmp_path, conf={})
+    assert checked == [True, True]
+    first.close()
+    second.close()
+
+
 def test_visibility_persists_and_counts_exclude_hidden(tmp_path, monkeypatch):
     m = core.Mirror(path=tmp_path, conf={})
     m.db.execute("INSERT INTO pr(key,repo,number,state,mine) VALUES('a/b#1','a/b',1,'open',1)")

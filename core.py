@@ -638,10 +638,18 @@ class Mirror:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);")
         self.db.executescript(SCHEMA)
-        columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr)")}
-        if "unhide_snapshot" not in columns:
-            self.db.execute("ALTER TABLE pr ADD COLUMN unhide_snapshot TEXT NOT NULL DEFAULT '{}'")
-        self.set_meta(schema=SCHEMA_VERSION)
+        # Shared mirrors may be opened by several profiles at once. Serialize the
+        # schema check and migration so a second opener observes the new column.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr)")}
+            if "unhide_snapshot" not in columns:
+                self.db.execute("ALTER TABLE pr ADD COLUMN unhide_snapshot TEXT NOT NULL DEFAULT '{}'")
+            self.set_meta(schema=SCHEMA_VERSION)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         self.db.close()
