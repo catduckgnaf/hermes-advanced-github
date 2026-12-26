@@ -134,6 +134,29 @@ def test_inflight_poll_does_not_unhide_a_newer_hide_snapshot(gh, monkeypatch):
     assert "sample/app#7" not in mirror.hidden_pr_keys()
 
 
+def test_hidden_pr_outside_search_window_is_polled_for_attention(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    old = core.pr_row(node)
+    old["mine"] = 1
+    mirror._replace("pr", [old])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["activityReviews"] = {"nodes": [{"submittedAt": "2026-12-21T12:00:00Z",
+                                          "author": {"login": "reviewer"}}]}
+    calls = []
+
+    def graphql(query, variables):
+        calls.append(variables)
+        return {"t0": {"pullRequest": node}} if variables.get("o0") == "sample" else {}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert any(call.get("o0") == "sample" and call.get("p0") == 7 for call in calls)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+    assert mirror.pr_row("sample/app", 7)["mine"] == 1
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))
