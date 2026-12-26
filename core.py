@@ -853,9 +853,11 @@ class Mirror:
                 # First look since the hide: nothing was stored from Gitea yet, so what is dated after it is news.
                 old = {"activity": {}, "updated_at": since - 1,
                        "review": seen["review_at_hide"],
-                       "review_requested": seen["review_requested"] and seen["requested_at"] < since,
-                       "ci": "failure" if baseline.get("ci") == "failure" or seen["ci_failed_at"] < since else ""}
+                       "ci": "failure" if baseline.get("ci") == "failure" or 0 < seen["ci_failed_at"] < int(since) else ""}
                 current["activity"] = {a: t for a, t in seen["activity"].items() if (_ts(t) or 0) >= int(since)}
+            # Only a request dated before the hide was already there. Judged on every check, so one withdrawn and
+            # made again between two checks is news too.
+            old = {**old, "review_requested": seen["review_requested"] and 0 < seen["requested_at"] < int(since)}
             if pr_unhide_reasons(old, current, login):
                 self.db.execute("DELETE FROM pr_visibility WHERE key=? AND snapshot=?", (key, stored))
                 continue

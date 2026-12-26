@@ -284,3 +284,26 @@ def test_a_hide_survives_a_restart(world):
     fake, make = world
     make().set_pr_visibility([KEY], True)
     assert hidden(make())
+
+
+@pytest.mark.parametrize("entries", [[], [review(1, "owner", 0, state="REQUEST_REVIEW")]], ids=["undated", "same_second"])
+def test_a_request_not_dated_before_the_hide_brings_it_back(world, entries):
+    fake, make = world
+    mirror = make()
+    mirror.set_pr_visibility([KEY], True)
+    fake.pull["requested_reviewers"], fake.reviews = [{"login": "owner"}], entries
+    mirror.poll(force=True)
+    assert not hidden(mirror)
+
+
+def test_a_review_requested_again_between_two_checks_is_seen(world):
+    fake, make = world
+    mirror = make()
+    fake.pull["requested_reviewers"] = [{"login": "owner"}]
+    fake.reviews = [review(1, "owner", -100, state="REQUEST_REVIEW")]
+    mirror.set_pr_visibility([KEY], True)
+    mirror.poll(force=True)
+    assert hidden(mirror)
+    fake.reviews = [review(2, "owner", 60, state="REQUEST_REVIEW")]
+    mirror.poll(force=True)
+    assert not hidden(mirror)
