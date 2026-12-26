@@ -125,6 +125,13 @@ def test_inflight_poll_does_not_unhide_a_newer_hide_snapshot(gh, monkeypatch):
     monkeypatch.setattr(mirror, "_graphql", graphql)
     mirror._poll_prs(1)
     assert "sample/app#7" in mirror.hidden_pr_keys()
+    assert mirror.pr_row("sample/app", 7)["review"] == "approved"
+
+    # A later poll still observes a real subsequent decision change.
+    node["reviewDecision"] = "CHANGES_REQUESTED"
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"mine": {"nodes": [node]}})
+    mirror._poll_prs(2)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
 
 
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):

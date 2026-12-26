@@ -820,6 +820,8 @@ class Mirror:
             if m and (m.group(1), m.group(2), int(m.group(3))) not in wanted:
                 wanted.append((m.group(1), m.group(2), int(m.group(3))))
         found: dict[str, dict] = {}
+        # A hide made during network I/O has a newer baseline than this poll.
+        visibility_at_start = {r["key"]: r["snapshot"] for r in self.db.execute("SELECT key, snapshot FROM pr_visibility")}
         previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at, unhide_snapshot FROM pr")}
         completed: dict[str, dict] = {}
         login = self.meta("login")
@@ -912,7 +914,7 @@ class Mirror:
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
-        self._replace("pr", rows)
+        self._replace("pr", rows, visibility_at_start=visibility_at_start)
         self.set_meta(prs_at=now)
         try:
             self._poll_issue_previews()
@@ -945,14 +947,26 @@ class Mirror:
                 self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
                                 (json.dumps(preview) if body else "", updated_at, thread_id))
 
-    def _replace(self, table: str, rows: list[dict]) -> None:
+    def _replace(self, table: str, rows: list[dict], *, visibility_at_start: Optional[dict] = None) -> None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if table == "pr":
                 hidden = {r["key"]: r["snapshot"] for r in self.db.execute("SELECT key, snapshot FROM pr_visibility")}
+                if visibility_at_start is not None:
+                    # Preserve the newer mirror row as well as its hide snapshot;
+                    # otherwise the next poll could compare against stale data.
+                    changed = {key for key, snapshot in hidden.items()
+                               if visibility_at_start.get(key) != snapshot}
+                    if changed:
+                        current = {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr") if r["key"] in changed}
+                        rows = [current.get(row["key"], row) for row in rows]
+                        present = {row["key"] for row in rows}
+                        rows.extend(row for key, row in current.items() if key not in present)
+                else:
+                    changed = set()
                 login = self.meta("login")
                 for row in rows:
-                    if row["key"] not in hidden:
+                    if row["key"] not in hidden or row["key"] in changed:
                         continue
                     try:
                         before = json.loads(hidden[row["key"]] or "{}")
