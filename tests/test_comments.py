@@ -134,6 +134,27 @@ def test_inflight_poll_does_not_unhide_a_newer_hide_snapshot(gh, monkeypatch):
     assert "sample/app#7" not in mirror.hidden_pr_keys()
 
 
+def test_inflight_poll_does_not_undo_unhide_and_rehide_with_same_snapshot(gh, monkeypatch):
+    _, mirror, _ = gh
+    node = pr_node("sample/app", 7, "Invented request")
+    node["reviewDecision"] = "APPROVED"
+    mirror._replace("pr", [core.pr_row(node)])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["reviewDecision"] = "CHANGES_REQUESTED"
+
+    def graphql(query, variables):
+        # A user changes their mind while an older poll is in flight. The
+        # second hide has identical signals, but is a distinct user action.
+        mirror.set_pr_visibility(["sample/app#7"], False)
+        mirror.set_pr_visibility(["sample/app#7"], True)
+        return {"mine": {"nodes": [node]}}
+
+    monkeypatch.setattr(mirror, "_graphql", graphql)
+    mirror._poll_prs(1)
+    assert "sample/app#7" in mirror.hidden_pr_keys()
+    assert mirror.pr_row("sample/app", 7)["review"] == "approved"
+
+
 def test_hidden_pr_outside_search_window_is_polled_for_attention(gh, monkeypatch):
     _, mirror, _ = gh
     mirror.set_meta(login="owner")
