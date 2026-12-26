@@ -841,7 +841,21 @@ class Mirror:
                 if row:
                     row["comments"] = old.get("comments") or "[]"
                     row["comments_updated_at"] = old["comments_updated_at"]
-                    row["unhide_snapshot"] = old.get("unhide_snapshot") or row["unhide_snapshot"]
+                    # The preview can be cached, but the activity query is fresh even
+                    # when updatedAt is unchanged (for example a new review). Keep
+                    # older paginated thread activity while incorporating fresh data.
+                    try:
+                        prior = json.loads(old.get("unhide_snapshot") or "{}")
+                        fresh = json.loads(row["unhide_snapshot"])
+                        for field in ("activity", "reviews"):
+                            merged = dict(prior.get(field) or {})
+                            for author, timestamp in (fresh.get(field) or {}).items():
+                                if (_ts(timestamp) or 0) > (_ts(merged.get(author)) or 0):
+                                    merged[author] = timestamp
+                            fresh[field] = merged
+                        row["unhide_snapshot"] = json.dumps(fresh)
+                    except (ValueError, TypeError, AttributeError):
+                        pass  # retain the freshly parsed activity
                     completed[key] = row
                 return row
             incomplete = False

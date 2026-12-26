@@ -91,6 +91,23 @@ def test_pr_comment_cache_is_refreshed_when_its_validity_marker_is_missing(gh, m
     assert len(calls) == 2
 
 
+def test_unchanged_preview_marker_does_not_mask_new_review_activity(gh, monkeypatch):
+    _, mirror, _ = gh
+    mirror.set_meta(login="owner")
+    node = pr_node("sample/app", 7, "Invented request")
+    old = core.pr_row(node)
+    old["unhide_snapshot"] = json.dumps({"activity": {"earlier": "2026-01-01T00:00:00Z"}})
+    mirror._replace("pr", [old])
+    mirror.set_pr_visibility(["sample/app#7"], True)
+    node["activityReviews"] = {"nodes": [{"submittedAt": "2026-12-21T12:00:00Z",
+                                          "author": {"login": "reviewer"}}]}
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"mine": {"nodes": [node]}})
+    mirror._poll_prs(1)
+    assert "sample/app#7" not in mirror.hidden_pr_keys()
+    activity = json.loads(mirror.pr_row("sample/app", 7)["unhide_snapshot"])["activity"]
+    assert set(activity) >= {"earlier", "reviewer"}
+
+
 def test_expanded_comments_are_read_on_demand_and_ordered(gh, monkeypatch):
     _, mirror, _ = gh
     row = core.pr_row(pr_node("sample/app", 7, "Invented request"))
