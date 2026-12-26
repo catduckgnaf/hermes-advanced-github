@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, updated_at REAL);
 """
 
+# Columns added since the first release (schema 2). A mirror from any older version gets the ones it lacks.
+ADDED_COLUMNS = {
+    "thread": {"source": "TEXT NOT NULL DEFAULT 'GitHub'", "comment_preview": "TEXT NOT NULL DEFAULT ''",
+               "comment_preview_updated_at": "REAL"},
+    "pr": {"in_my_repos": "INTEGER NOT NULL DEFAULT 0", "comments": "TEXT NOT NULL DEFAULT '[]'",
+           "comments_updated_at": "REAL NOT NULL DEFAULT 0", "unhide_snapshot": "TEXT NOT NULL DEFAULT '{}'"},
+    "pr_visibility": {"snapshot": "TEXT NOT NULL DEFAULT '{}'", "after_poll": "INTEGER NOT NULL DEFAULT 0"},
+}
+
 PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft reviewDecision updatedAt
   author {{ login }} repository {{ nameWithOwner }}
   comments(last: 100) {{ nodes {{ body createdAt author {{ login }} url }} }}
@@ -494,11 +503,11 @@ def thread_row(n: dict) -> dict:
 HIDE_SIGNALS = ("ci", "review", "review_requested")
 
 
-def pr_unhide_reasons(old: Optional[dict], current: dict, login: str) -> list[str]:
+def pr_unhide_reasons(old: Optional[dict], current: dict, login: Optional[str]) -> list[str]:
     """Compare persisted snapshots, requiring an identity only for author signals."""
     if not old:
         return []
-    me = login.casefold()
+    me = (login or "").casefold()
 
     def changed(field: str) -> bool:
         if not me:
@@ -648,14 +657,14 @@ class Mirror:
         # schema check and migration so a second opener observes the new column.
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr)")}
-            if "unhide_snapshot" not in columns:
-                self.db.execute("ALTER TABLE pr ADD COLUMN unhide_snapshot TEXT NOT NULL DEFAULT '{}'")
-            visibility_columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr_visibility)")}
-            if "snapshot" not in visibility_columns:
-                self.db.execute("ALTER TABLE pr_visibility ADD COLUMN snapshot TEXT NOT NULL DEFAULT '{}'")
-            if "after_poll" not in visibility_columns:
-                self.db.execute("ALTER TABLE pr_visibility ADD COLUMN after_poll INTEGER NOT NULL DEFAULT 0")
+            added = False
+            for table, wanted in ADDED_COLUMNS.items():
+                present = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                for column in wanted.keys() - present:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {wanted[column]}")
+                    added = added or table != "pr_visibility"
+            if added:  # the next poll reads everything again, so the new columns are filled in
+                self.set_meta(modified="", last_full=0, prs_at=0)
             self.set_meta(schema=SCHEMA_VERSION)
             self.db.execute("COMMIT")
         except BaseException:

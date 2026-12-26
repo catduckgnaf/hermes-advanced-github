@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from advanced_github import core, service
 
 
@@ -15,6 +17,36 @@ def test_existing_database_migrates_without_dropping_rows(tmp_path):
     assert m.db.execute('SELECT key FROM pr').fetchone()[0] == 'a/b#1'
     assert 'unhide_snapshot' in {r[1] for r in m.db.execute('PRAGMA table_info(pr)')}
     assert 'snapshot' in {r[1] for r in m.db.execute('PRAGMA table_info(pr_visibility)')}
+    m.close()
+
+
+# The tables as earlier releases created them.
+THREAD_2 = ("id TEXT PRIMARY KEY, repo TEXT NOT NULL, type TEXT, title TEXT, reason TEXT, unread INTEGER NOT NULL, "
+            "updated_at REAL, last_read_at REAL, url TEXT, api_url TEXT, comment_url TEXT, private INTEGER NOT NULL DEFAULT 0")
+PR_2 = ("key TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, url TEXT, author TEXT, state TEXT, "
+        "draft INTEGER NOT NULL DEFAULT 0, ci TEXT, review TEXT, updated_at REAL, mine INTEGER NOT NULL DEFAULT 0, "
+        "review_requested INTEGER NOT NULL DEFAULT 0, in_inbox INTEGER NOT NULL DEFAULT 0")
+PR_3 = PR_2 + ", in_my_repos INTEGER NOT NULL DEFAULT 0"
+THREAD_4 = THREAD_2 + ", source TEXT NOT NULL DEFAULT 'GitHub'"
+
+
+@pytest.mark.parametrize("version, thread, pr", [("2", THREAD_2, PR_2), ("3", THREAD_2, PR_3), ("4", THREAD_4, PR_3)])
+def test_every_released_schema_gets_all_current_columns(tmp_path, version, thread, pr):
+    db = sqlite3.connect(tmp_path / 'github.db')
+    db.executescript(f"CREATE TABLE thread({thread}); CREATE TABLE pr({pr}); CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);")
+    db.execute("INSERT INTO pr(key, repo, number) VALUES('a/b#1', 'a/b', 1)")
+    db.executemany("INSERT INTO meta VALUES(?, ?)", [('schema', version), ('modified', 'yesterday'), ('prs_at', '5')])
+    db.commit()
+    db.close()
+    current = sqlite3.connect(':memory:')
+    current.executescript(core.SCHEMA)
+    m = core.Mirror(path=tmp_path, conf={})
+    for table in ('thread', 'pr'):
+        def columns(source):
+            return {r[1] for r in source.execute(f'PRAGMA table_info({table})')}
+        assert columns(m.db) == columns(current)
+    assert m.db.execute('SELECT comments FROM pr').fetchone()[0] == '[]'
+    assert not m.meta('modified') and not m._f('prs_at')
     m.close()
 
 

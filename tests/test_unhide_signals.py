@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from advanced_github import core
 
 
@@ -40,7 +42,8 @@ def test_review_decision_change_unhides_without_a_new_review():
     assert "review_decision" in core.pr_unhide_reasons(old, current, "me")
 
 
-def test_review_decision_and_ci_changes_do_not_require_a_known_login():
+@pytest.mark.parametrize("login", ["", None])
+def test_review_decision_and_ci_changes_do_not_require_a_known_login(login):
     old = {"activity": {}, "review": "approved", "ci": "success", "review_requested": False}
     current = {**old, "review": "changes_requested", "ci": "failure"}
-    assert set(core.pr_unhide_reasons(old, current, "")) == {"review_decision", "ci_failure"}
+    assert set(core.pr_unhide_reasons(old, current, login)) == {"review_decision", "ci_failure"}
