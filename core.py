@@ -100,6 +100,7 @@ PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft revi
   comments(last: 100) {{ nodes {{ body createdAt author {{ login }} url }} }}
   reviews(last: 10) {{ nodes {{ body submittedAt author {{ login }} url }} }}
   activityReviews: reviews(last: 100) {{ nodes {{ submittedAt author {{ login }} }} }}
+  reviewRequests(first: 100) {{ nodes {{ requestedReviewer {{ ... on User {{ login }} }} }} }}
   reviewThreads(first: {PREVIEW_THREAD_LIMIT}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ comments(last: 10) {{ nodes {{ body path createdAt author {{ login }} url }} }} }} }}
   commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }}"""
 
@@ -848,10 +849,15 @@ class Mirror:
             if key in completed:
                 return completed[key]
             old = previous_prs.get(key)
+            requested = bool(login and any(
+                (((item or {}).get("requestedReviewer") or {}).get("login") or "").casefold() == login.casefold()
+                for item in ((node.get("reviewRequests") or {}).get("nodes") or [])
+            ))
             current_updated = _ts(node.get("updatedAt"))
             if old and old.get("updated_at") == current_updated and old.get("comments_updated_at") == current_updated:
                 row = pr_row(node)
                 if row:
+                    row["review_requested"] = int(requested)
                     row["comments"] = old.get("comments") or "[]"
                     row["comments_updated_at"] = old["comments_updated_at"]
                     # The preview can be cached, but the activity query is fresh even
@@ -895,6 +901,7 @@ class Mirror:
                     incomplete = True  # keep the pull request itself; its preview is retried next refresh
             row = pr_row(node)
             if row:
+                row["review_requested"] = int(requested)
                 if incomplete:
                     row["comments_updated_at"] = 0
                 completed[key] = row
@@ -981,6 +988,9 @@ class Mirror:
                 login = self.meta("login")
                 for row in rows:
                     if row["key"] not in hidden or row["key"] in changed:
+                        continue
+                    if row.get("state") in ("closed", "merged"):
+                        self.db.execute("DELETE FROM pr_visibility WHERE key=?", (row["key"],))
                         continue
                     try:
                         before = json.loads(hidden[row["key"]] or "{}")
