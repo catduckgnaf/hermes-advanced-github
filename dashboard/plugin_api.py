@@ -155,7 +155,7 @@ class ChatRef(BaseModel):
     head: str = Field(min_length=40, max_length=40)
     profile: str = Field(min_length=1, max_length=64)
     session_id: str = Field(min_length=1, max_length=160)
-    sent: bool = False
+    sent: Optional[bool] = None
     forget: bool = False
 
 

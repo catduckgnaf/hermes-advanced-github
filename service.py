@@ -382,7 +382,7 @@ def local_review(repo: Any, number: Any, mirror: Optional[core.Mirror] = None,
             m.close()
 
 
-def local_review_record(repo: Any, number: Any, head: Any, profile: Any, session_id: Any, sent: Any = False,
+def local_review_record(repo: Any, number: Any, head: Any, profile: Any, session_id: Any, sent: Any = None,
                         forget: Any = False, runs: Optional[runbook.Runs] = None) -> dict:
     """Remember (or, for a deleted chat, forget) the chat of one pull request and head. Ids only."""
     if not (isinstance(repo, str) and core.REPO_RE.match(repo) and isinstance(number, int) and number > 0
@@ -391,8 +391,9 @@ def local_review_record(repo: Any, number: Any, head: Any, profile: Any, session
             and isinstance(session_id, str) and core.SESSION_RE.match(session_id)):
         return {"ok": False, "message": "Not a review chat."}
     book, key = _runs(runs), _chat_key(repo, number, head)
-    done = book.chat_forget(key, session_id) if forget is True else book.chat_save(key, profile, session_id, sent is True)
-    return {"ok": done, "message": "" if done else "The chat could not be remembered."}
+    done = (book.chat_forget(key, session_id) if forget is True
+            else book.chat_save(key, profile, session_id, sent if isinstance(sent, bool) else None))
+    return {"ok": done, "message": "" if done else "The chat could not be remembered, or another window already has it."}
 
 
 def run_report(run_id: Any, state: Any = None, detail: Any = None, profile: Any = None, session_id: Any = None,

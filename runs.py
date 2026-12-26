@@ -286,14 +286,25 @@ class Runs:
             return None
         return {"profile": row["profile"], "session_id": row["session_id"], "sent": bool(row["sent"])}
 
-    def chat_save(self, key: str, profile: str, session_id: str, sent: bool, now: Optional[float] = None) -> bool:
+    def chat_save(self, key: str, profile: str, session_id: str, sent: Optional[bool] = None,
+                  now: Optional[float] = None) -> bool:
+        """Remember the chat. ``sent`` ``True`` claims the one send of the prompt, ``False`` gives the claim back and
+        ``None`` leaves it as it is. ``False`` is answered, and nothing changes, when another chat is already
+        remembered for this key, the send is already claimed or the file cannot be written."""
         now = time.time() if now is None else now
         try:
             with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")   # an error leaves the transaction to be rolled back on close
                 db.execute("DELETE FROM chat WHERE updated_at < ?", (now - CHAT_KEEP,))
-                db.execute("INSERT OR REPLACE INTO chat VALUES(?, ?, ?, ?, ?)", (key, profile, session_id, int(sent), now))
+                row = db.execute("SELECT session_id, sent FROM chat WHERE key=?", (key,)).fetchone()
+                if row and (row["session_id"] != session_id or (sent is True and row["sent"])):
+                    db.execute("ROLLBACK")
+                    return False
+                value = int(sent) if sent is not None else (row["sent"] if row else 0)
+                db.execute("INSERT OR REPLACE INTO chat VALUES(?, ?, ?, ?, ?)", (key, profile, session_id, value, now))
                 db.execute("DELETE FROM chat WHERE key NOT IN (SELECT key FROM chat ORDER BY updated_at DESC LIMIT ?)",
                            (KEEP_ROWS,))
+                db.execute("COMMIT")
             return True
         except (sqlite3.Error, OSError):
             return False

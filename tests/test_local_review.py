@@ -158,6 +158,24 @@ def test_the_same_head_reopens_its_chat_and_a_new_head_does_not(env):
     assert save(forget=True)["ok"] and plan(env)["session_id"] == ""
 
 
+def test_the_send_is_claimed_once_and_a_second_chat_never_replaces_the_first(env):
+    runs = env[2]
+    head = plan(env)["head"]
+    save = lambda sid, **kw: service.local_review_record("up/stream", 3, head, "coding", sid, runs=runs, **kw)["ok"]
+    assert save("s-1") and save("s-1", sent=True)
+    assert not save("s-1", sent=True)                      # a second window cannot send it again
+    assert save("s-1") and plan(env)["sent"] is True       # remembering it again keeps the claim
+    assert not save("s-2") and plan(env)["session_id"] == "s-1"
+    assert save("s-1", sent=False) and save("s-1", sent=True)
+
+
+def test_an_unwritable_record_is_reported(tmp_path, env):
+    bad = tmp_path / "dir.db"
+    bad.mkdir()
+    out = service.local_review_record("up/stream", 3, "a" * 40, "coding", "s-1", runs=runbook.Runs(bad))
+    assert not out["ok"] and out["message"]
+
+
 def test_a_chat_record_takes_ids_only(env):
     runs = env[2]
     bad = (("x", 3, "a" * 40, "coding", "s"), ("o/r", 0, "a" * 40, "coding", "s"), ("o/r", 3, "abc", "coding", "s"),
@@ -198,6 +216,7 @@ const reset = (over = {}) => {
 }
 const ctx = { setTimeout: fn => { fn(); return 0 }, storage: { get: (k, d) => d, set: () => {} }, rest: async (path, opts) => {
   restCalls.push([path, opts?.body])
+  if (path === '/local-review-record' && scripted.recordFails?.(opts.body)) return { ok: false, message: 'not saved' }
   if (path === '/local-review') return { ok: true, head: 'a'.repeat(40), profile: 'coding', title: 'T', prompt: 'PROMPT',
     session_id: scripted.session_id, sent: scripted.sent }
   if (path === '/run-start') return { ok: false, message: 'stop here' }
@@ -264,6 +283,12 @@ out.gone = await run({ session_id: 'stored-0', sent: true, fail: { 'session.resu
 out.offline = await run({ session_id: 'stored-0', sent: true, fail: { 'session.resume': 'socket closed' } })
 out.otherMissing = await run({ session_id: 'stored-0', sent: true, fail: { 'session.resume': 'profile not found' } })
 out.canonicalGone = await run({ session_id: 'stored-0', sent: true, fail: { 'session.resume': 'not_found' } })
+out.unsaved = await run({ recordFails: () => true })
+out.unclaimed = await run({ recordFails: b => b.sent === true })
+reset()
+host.composer = { submit: () => false }
+out.refusedSubmit = { ok: await __t.openLocalReview(ctx, base),
+  records: restCalls.filter(c => c[0] === '/local-review-record').map(c => c[1].sent ?? null) }
 out.createFails = await run({ fail: { 'session.create': 'refused' } })
 reset()
 out.double = await Promise.all([__t.openLocalReview(ctx, base), __t.openLocalReview(ctx, base)])
@@ -372,6 +397,13 @@ def test_a_new_chat_is_visible_opened_by_its_id_and_given_the_prompt_once(page):
     assert got["calls"][1][1] == "stored-1" and got["calls"][1][2]["awaitHydration"] is True
     assert got["calls"][2][1:] == ["stored-1", "PROMPT"]
     assert [(r["session_id"], r.get("sent")) for r in got["records"]] == [("stored-1", None), ("stored-1", True)]
+
+
+@needs_node
+def test_nothing_is_sent_unless_the_chat_is_remembered(page):
+    for got in (page["unsaved"], page["unclaimed"]):
+        assert not got["ok"] and not _named(got, "submit") and got["notes"][0][0] == "error"
+    assert page["refusedSubmit"] == {"ok": False, "records": [None, True, False]}   # the claim is given back
 
 
 @needs_node

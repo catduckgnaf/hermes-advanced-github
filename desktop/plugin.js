@@ -214,6 +214,11 @@ async function localChat(ctx, base) {
   try {
     const record = extra => ctx.rest('/local-review-record', { method: 'POST',
       body: { ...base, head: res.head, profile: res.profile, ...extra } }).catch(() => null)
+    // Nothing is sent unless it is remembered first: an unremembered chat would be reviewed again on the next click.
+    const remember = async extra => {
+      const saved = await record(extra)
+      if (!saved?.ok) throw new Error(saved?.message || 'The chat could not be remembered, so nothing was sent.')
+    }
     let id = res.session_id
     if (id) {
       try {
@@ -231,20 +236,19 @@ async function localChat(ctx, base) {
       const made = await ask(route, res.profile, 'session.create', { hidden: false, title: res.title })
       id = made?.stored_session_id || made?.session_id
       if (!id) throw new Error('the gateway did not return a session')
-      await record({ session_id: id })
+      await remember({ session_id: id })
     }
     // A click on Review locally is a navigation: resume even over a cached view. No history is required, so a chat
     // whose first turn never landed still opens instead of timing out.
     await host.openSession(id, { profile: res.profile, awaitHydration: true, expectHistory: false, forceResume: sent })
     if (sent) return true
     await wait(ctx, 300)
+    await remember({ session_id: id, sent: true })   // claims the one send, also against another window
     for (let n = 0; n < COMPOSER_TRIES; n++) {
       if (n) await wait(ctx, 150)
-      if (host.composer.submit(id, res.prompt)) {
-        await record({ session_id: id, sent: true })
-        return true
-      }
+      if (host.composer.submit(id, res.prompt)) return true
     }
+    await record({ session_id: id, sent: false })    // not taken: the next click may send it
     host.notify({ kind: 'error', message: `A chat is open in ${res.profile}, but its message box did not answer. Click Review locally again.` })
     return false
   } finally {
@@ -589,7 +593,7 @@ function RunStatus({ ctx, run, retry }) {
       children: 'Cancel' }),
     run.active && run.cancel_requested && jsx('span', { className: 'agh-ok', children: 'Cancelling' }),
     over && run.session_id && jsx(Button, { size: 'sm', variant: 'outline', onClick: () => openResult(run), children: 'Open result' }),
-    over && run.state !== 'completed' && jsx(Button, { size: 'sm', variant: 'ghost', onClick: retry, children: 'Retry' })
+    over && run.state !== 'completed' && retry && jsx(Button, { size: 'sm', variant: 'ghost', onClick: retry, children: 'Retry' })
   ] })
 }
 
@@ -689,7 +693,7 @@ function PrActions({ ctx, pr, review, runs }) {
     (pr.mine || pr.in_my_repos) && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
       title: 'Merge it, only when CI is green on its current head, it is approved and nothing is unresolved',
       onClick: startMerge, children: 'Merge' }),
-    mine.review && jsx(RunStatus, { ctx, run: mine.review, retry: () => post({ ...(asked ? { account: asked } : {}), retry: true }) }),
+    mine.review && jsx(RunStatus, { ctx, run: mine.review,       retry: mode === 'local' ? null : () => post({ ...(asked ? { account: asked } : {}), retry: true }) }),
     mine.work && jsx(RunStatus, { ctx, run: mine.work, retry: () => run('work', { retry: true }) }),
     mode !== 'local' && picking && eligible.length > 1 && jsx(SegmentedControl, { value: target, onChange: id => { setOverride(id) },
       options: eligible.map(a => ({ id: a.id, label: a.id })) }),
