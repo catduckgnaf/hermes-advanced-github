@@ -252,6 +252,8 @@ def pull_signals(api_base: str, repo: str, number: int, token: str, login: str, 
     me = login.casefold()
     activity: dict[str, str] = {}
     stamp = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Gitea's two comment lists (here and per review below) take no page or limit: one answer holds them all.
+    # Reading them with _pages would get the same list on every page and never reach an empty one.
     comments = fetch_json(f"{root}/issues/{int(number)}/comments?since={urllib.parse.quote(stamp)}", token)
     for item in _objects(comments):
         _later(activity, _login_of(item), item.get("created_at"))
