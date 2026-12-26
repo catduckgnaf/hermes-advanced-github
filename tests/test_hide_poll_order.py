@@ -71,3 +71,18 @@ def test_team_review_request_in_an_owned_repository_is_kept(gh, monkeypatch):
     monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"review": {"nodes": [node]}, "owned": {"nodes": [node]}})
     mirror._poll_prs(1)
     assert mirror.pr_row("sample/app", 7)["review_requested"] == 1
+
+
+def test_a_hidden_pull_request_missing_from_one_poll_can_still_come_back(gh, monkeypatch):
+    """GitHub can answer null for one pull request; without its row the hide could never be polled or undone."""
+    _, mirror, _ = gh
+    start(mirror, pr_node("sample/app", 7, "Invented request", ci="SUCCESS"))
+    monkeypatch.setattr(mirror, "_graphql", lambda query, variables: {"mine": {"nodes": []}, "t0": {"pullRequest": None}})
+    mirror._poll_prs(1)
+    assert mirror.prs()[KEY]["hidden"]
+    poll(mirror, monkeypatch, pr_node("sample/app", 7, "Invented request", ci="FAILURE"), 2)
+    assert not mirror.prs()[KEY]["hidden"]
+    mirror.set_pr_visibility([KEY], True)
+    mirror._graphql = lambda query, variables: {}
+    mirror._poll_prs(3)
+    assert mirror.set_pr_visibility([KEY], False) == [KEY]

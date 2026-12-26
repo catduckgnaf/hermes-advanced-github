@@ -1019,17 +1019,16 @@ class Mirror:
 
     def _apply_visibility(self, rows: list[dict], poll_number: Optional[int]) -> list[dict]:
         """End the hides this poll has news for, inside the caller's transaction. A poll that started before the
-        hide says nothing about it: the hide and the row it was made on both stay."""
+        hide, or got no answer for the pull request, says nothing about it: the hide and its row both stay, since
+        without the row it could be neither polled nor unhidden."""
         by_key = {row["key"]: row for row in rows}
         for hide in self.db.execute("SELECT key, snapshot, after_poll FROM pr_visibility").fetchall():
             key = hide["key"]
-            if poll_number is not None and hide["after_poll"] >= poll_number:
+            row = by_key.get(key)
+            if not row or (poll_number is not None and hide["after_poll"] >= poll_number):
                 kept = self.db.execute("SELECT * FROM pr WHERE key=?", (key,)).fetchone()
                 if kept:
                     by_key[key] = dict(kept)
-                continue
-            row = by_key.get(key)
-            if not row:
                 continue
             try:
                 baseline = json.loads(hide["snapshot"] or "{}")
