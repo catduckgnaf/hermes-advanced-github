@@ -819,6 +819,17 @@ class Mirror:
             m = PR_API_RE.match(r["api_url"] or "")
             if m and (m.group(1), m.group(2), int(m.group(3))) not in wanted:
                 wanted.append((m.group(1), m.group(2), int(m.group(3))))
+        inbox_wanted = set(wanted)
+        # Include hidden PRs even when they have fallen outside search windows.
+        # Reuse the same batched queries as inbox PRs rather than a new request type.
+        hidden_groups = {}
+        for r in self.db.execute("SELECT p.key, p.repo, p.number, p.mine, p.in_my_repos FROM pr p JOIN pr_visibility v ON v.key=p.key"):
+            if REPO_RE.fullmatch(r["repo"] or ""):
+                owner, name = r["repo"].split("/", 1)
+                item = (owner, name, int(r["number"]))
+                hidden_groups[r["key"]] = {"mine": r["mine"], "in_my_repos": r["in_my_repos"]}
+                if item not in wanted:
+                    wanted.append(item)
         found: dict[str, dict] = {}
         # A hide made during network I/O has a newer baseline than this poll.
         visibility_at_start = {r["key"]: r["snapshot"] for r in self.db.execute("SELECT key, snapshot FROM pr_visibility")}
@@ -906,7 +917,10 @@ class Mirror:
             for i in range(len(chunk)):
                 row = prepare_pr(((data.get(f"t{i}") or {}).get("pullRequest")))
                 if row:
-                    row["in_inbox"] = 1
+                    groups = hidden_groups.get(row["key"], {})
+                    row.update(groups)
+                    if chunk[i] in inbox_wanted:
+                        row["in_inbox"] = 1
                     found[row["key"]] = {**found.get(row["key"], {}), **row}
             for label, flag in (("mine", "mine"), ("review", "review_requested"), ("owned", "in_my_repos")):
                 for node in ((data.get(label) or {}).get("nodes") or []):
