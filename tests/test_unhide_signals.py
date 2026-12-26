@@ -34,10 +34,13 @@ def test_unhide_comparison_handles_transitions_and_missing_baseline():
     assert not core.pr_unhide_reasons(current, {**current, "ci": "success"}, "me")
 
 
-def test_review_decision_change_requires_other_actor_evidence():
-    old = {"activity": {}, "review": "", "ci": "success", "review_requested": False}
-    current = {**old, "review": "approved", "activity": {"me": "2026-01-01T00:00:00Z"}, "reviews": {"me": "2026-01-01T00:00:00Z"}}
-    assert not core.pr_unhide_reasons(old, current, "me")
-    current["activity"] = {"alice": "2026-01-01T00:00:00Z"}
-    current["reviews"] = dict(current["activity"])
+def test_review_decision_change_unhides_without_a_new_review():
+    old = {"activity": {}, "review": "approved", "ci": "success", "review_requested": False}
+    current = {**old, "review": "changes_requested"}
     assert "review_decision" in core.pr_unhide_reasons(old, current, "me")
+
+
+def test_review_decision_and_ci_changes_do_not_require_a_known_login():
+    old = {"activity": {}, "review": "approved", "ci": "success", "review_requested": False}
+    current = {**old, "review": "changes_requested", "ci": "failure"}
+    assert set(core.pr_unhide_reasons(old, current, "")) == {"review_decision", "ci_failure"}
