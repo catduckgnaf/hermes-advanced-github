@@ -59,6 +59,19 @@ def test_hide_saves_baseline_separately_from_later_mirror_rows(tmp_path):
     m.close()
 
 
+def test_poll_compares_hidden_pr_to_hide_time_snapshot(tmp_path):
+    m = core.Mirror(path=tmp_path, conf={})
+    m.db.execute("INSERT INTO pr(key,repo,number,state,ci,review,review_requested,unhide_snapshot) "
+                 "VALUES(?,?,?,?,?,?,?,?)", ('a/b#1', 'a/b', 1, 'open', 'pending', 'approved', 0, '{"activity": {}}'))
+    m.set_pr_visibility(['a/b#1'], True)
+    # A concurrent mirror writer may have already stored the latest poll row.
+    m.db.execute("UPDATE pr SET ci='failure' WHERE key='a/b#1'")
+    current = dict(m.db.execute("SELECT * FROM pr WHERE key='a/b#1'").fetchone())
+    m._replace('pr', [current])
+    assert 'a/b#1' not in m.hidden_pr_keys()
+    m.close()
+
+
 def test_visibility_persists_and_counts_exclude_hidden(tmp_path, monkeypatch):
     m = core.Mirror(path=tmp_path, conf={})
     m.db.execute("INSERT INTO pr(key,repo,number,state,mine) VALUES('a/b#1','a/b',1,'open',1)")
