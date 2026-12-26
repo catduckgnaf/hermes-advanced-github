@@ -21,6 +21,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
+import uuid
 from contextlib import closing
 from email.utils import formatdate
 from pathlib import Path
@@ -649,6 +650,8 @@ class Mirror:
             visibility_columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr_visibility)")}
             if "snapshot" not in visibility_columns:
                 self.db.execute("ALTER TABLE pr_visibility ADD COLUMN snapshot TEXT NOT NULL DEFAULT '{}'")
+            if "generation" not in visibility_columns:
+                self.db.execute("ALTER TABLE pr_visibility ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
             self.set_meta(schema=SCHEMA_VERSION)
             self.db.execute("COMMIT")
         except BaseException:
@@ -833,7 +836,7 @@ class Mirror:
                     wanted.append(item)
         found: dict[str, dict] = {}
         # A hide made during network I/O has a newer baseline than this poll.
-        visibility_at_start = {r["key"]: r["snapshot"] for r in self.db.execute("SELECT key, snapshot FROM pr_visibility")}
+        visibility_at_start = {r["key"]: r["generation"] for r in self.db.execute("SELECT key, generation FROM pr_visibility")}
         previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at, unhide_snapshot FROM pr")}
         completed: dict[str, dict] = {}
         login = self.meta("login")
@@ -972,12 +975,13 @@ class Mirror:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if table == "pr":
-                hidden = {r["key"]: r["snapshot"] for r in self.db.execute("SELECT key, snapshot FROM pr_visibility")}
+                visibility = {r["key"]: (r["snapshot"], r["generation"]) for r in self.db.execute("SELECT key, snapshot, generation FROM pr_visibility")}
+                hidden = {key: value[0] for key, value in visibility.items()}
                 if visibility_at_start is not None:
                     # Preserve the newer mirror row as well as its hide snapshot;
                     # otherwise the next poll could compare against stale data.
-                    changed = {key for key, snapshot in hidden.items()
-                               if visibility_at_start.get(key) != snapshot}
+                    changed = {key for key, (_, generation) in visibility.items()
+                               if visibility_at_start.get(key) != generation}
                     if changed:
                         current = {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr") if r["key"] in changed}
                         rows = [current.get(row["key"], row) for row in rows]
@@ -1069,8 +1073,8 @@ class Mirror:
                     except (ValueError, TypeError):
                         snapshot = {}
                     snapshot.update({field: row[field] for field in ("ci", "review", "review_requested")})
-                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot) VALUES(?, ?)",
-                                            (key, json.dumps(snapshot))).rowcount
+                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot, generation) VALUES(?, ?, ?)",
+                                            (key, json.dumps(snapshot), uuid.uuid4().hex)).rowcount
                 else:
                     count = self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,)).rowcount
                 if count:
