@@ -935,21 +935,20 @@ class Mirror:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if table == "pr":
-                previous = {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr")}
+                hidden = {r["key"]: r["snapshot"] for r in self.db.execute("SELECT key, snapshot FROM pr_visibility")}
                 login = self.meta("login")
                 for row in rows:
-                    old = previous.get(row["key"])
-                    if not old:
+                    if row["key"] not in hidden:
                         continue
                     try:
-                        before = json.loads(old.get("unhide_snapshot") or "{}")
+                        before = json.loads(hidden[row["key"]] or "{}")
                         after = json.loads(row.get("unhide_snapshot") or "{}")
                     except (ValueError, TypeError):
                         continue
-                    if not before or not after:
+                    if not isinstance(before, dict) or not before or not isinstance(after, dict) or not after:
                         continue
                     for field in ("review", "ci", "review_requested"):
-                        before[field], after[field] = old.get(field), row.get(field)
+                        after[field] = row.get(field)
                     if pr_unhide_reasons(before, after, login):
                         self.db.execute("DELETE FROM pr_visibility WHERE key=?", (row["key"],))
             self.db.execute(f"DELETE FROM {table}")
