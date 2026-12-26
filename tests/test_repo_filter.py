@@ -160,6 +160,7 @@ out.unread = { rows: rows(inbox('unread', 'all')), waiting: waiting(inbox('unrea
   labels: labels(inbox('unread', 'all')) }
 out.all = { rows: rows(inbox('all', 'all')), waiting: waiting(inbox('all', 'waiting')) }
 out.repoLabels = labels(inbox('unread', 'all', 'GitHub:acme/app'))
+out.hiddenNotes = ['waiting', 'red', 'green'].map(category => text(inbox('unread', category)))
 // A waiting row and both red/green notification rows must expose the same action.
 for (const [category, key] of [['waiting', 'acme/app#1'], ['red', '1'], ['green', '2']]) {
   calls.length = 0
@@ -220,6 +221,13 @@ def test_hidden_prs_are_excluded_from_unread_rows_waiting_and_counts(visibility)
     assert set(visibility["unread"]["waiting"]) == {"acme/app#1", "acme/app#2"}
     assert visibility["unread"]["labels"] == ["All 2", "PRs waiting 2"]
     assert visibility["repoLabels"] == ["All 2", "PRs waiting 2"]
+
+
+def test_hidden_count_is_specific_to_the_current_view(visibility):
+    waiting, red, green = visibility["hiddenNotes"]
+    assert "1 hidden" in waiting
+    assert "1 hidden" not in red
+    assert "1 hidden" in green
 
 
 def test_all_view_allows_finding_hidden_prs(visibility):
