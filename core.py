@@ -21,7 +21,6 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
-import uuid
 from contextlib import closing
 from email.utils import formatdate
 from pathlib import Path
@@ -492,6 +491,9 @@ def thread_row(n: dict) -> dict:
             "private": 1 if repo.get("private") else 0, "source": "GitHub"}
 
 
+HIDE_SIGNALS = ("ci", "review", "review_requested")
+
+
 def pr_unhide_reasons(old: Optional[dict], current: dict, login: str) -> list[str]:
     """Compare persisted snapshots, requiring an identity only for author signals."""
     if not old:
@@ -503,7 +505,9 @@ def pr_unhide_reasons(old: Optional[dict], current: dict, login: str) -> list[st
             return False
         before = old.get(field) or {}
         for author, timestamp in (current.get(field) or {}).items():
-            if author.casefold() != me and _ts(timestamp) and (_ts(timestamp) or 0) > (_ts(before.get(author)) or 0):
+            # Activity can be old yet first seen now (a migrated row, a thread page that failed), so it must
+            # also be later than the pull request's own last update when it was hidden.
+            if author.casefold() != me and (_ts(timestamp) or 0) > max(_ts(before.get(author)) or 0, old.get("updated_at") or 0):
                 return True
         return False
 
@@ -650,8 +654,8 @@ class Mirror:
             visibility_columns = {r[1] for r in self.db.execute("PRAGMA table_info(pr_visibility)")}
             if "snapshot" not in visibility_columns:
                 self.db.execute("ALTER TABLE pr_visibility ADD COLUMN snapshot TEXT NOT NULL DEFAULT '{}'")
-            if "generation" not in visibility_columns:
-                self.db.execute("ALTER TABLE pr_visibility ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
+            if "after_poll" not in visibility_columns:
+                self.db.execute("ALTER TABLE pr_visibility ADD COLUMN after_poll INTEGER NOT NULL DEFAULT 0")
             self.set_meta(schema=SCHEMA_VERSION)
             self.db.execute("COMMIT")
         except BaseException:
@@ -816,8 +820,22 @@ class Mirror:
         self.set_meta(modified=modified, last_full=self._f("last_full") if conditional else now)
         return "changed"
 
+    def _start_pr_poll(self) -> int:
+        """The next poll number. Polls can overlap (a forced refresh, another profile) and the user can hide a
+        pull request while one is in flight, so order is decided by these numbers, never by comparing contents."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            number = int(self._f("pr_poll_started")) + 1
+            self.set_meta(pr_poll_started=number)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return number
+
     def _poll_prs(self, now: float) -> None:
         """State, CI and review for the inbox's pull requests and the owner's open ones, in batches."""
+        poll_number = self._start_pr_poll()
         wanted = []
         for r in self.db.execute("SELECT api_url FROM thread WHERE type='PullRequest'"):
             m = PR_API_RE.match(r["api_url"] or "")
@@ -835,8 +853,6 @@ class Mirror:
                 if item not in wanted:
                     wanted.append(item)
         found: dict[str, dict] = {}
-        # A hide made during network I/O has a newer baseline than this poll.
-        visibility_at_start = {r["key"]: r["generation"] for r in self.db.execute("SELECT key, generation FROM pr_visibility")}
         previous_prs = {r["key"]: dict(r) for r in self.db.execute("SELECT key, updated_at, comments, comments_updated_at, unhide_snapshot FROM pr")}
         completed: dict[str, dict] = {}
         login = self.meta("login")
@@ -860,7 +876,8 @@ class Mirror:
             if old and old.get("updated_at") == current_updated and old.get("comments_updated_at") == current_updated:
                 row = pr_row(node)
                 if row:
-                    row["review_requested"] = int(requested)
+                    if requested:  # the search also finds team requests, so never overrule it with a 0
+                        row["review_requested"] = 1
                     row["comments"] = old.get("comments") or "[]"
                     row["comments_updated_at"] = old["comments_updated_at"]
                     # The preview can be cached, but the activity query is fresh even
@@ -904,7 +921,8 @@ class Mirror:
                     incomplete = True  # keep the pull request itself; its preview is retried next refresh
             row = pr_row(node)
             if row:
-                row["review_requested"] = int(requested)
+                if requested:
+                    row["review_requested"] = 1
                 if incomplete:
                     row["comments_updated_at"] = 0
                 completed[key] = row
@@ -938,7 +956,7 @@ class Mirror:
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
-        self._replace("pr", rows, visibility_at_start=visibility_at_start)
+        self._replace("pr", rows, poll_number=poll_number)
         self.set_meta(prs_at=now)
         try:
             self._poll_issue_previews()
@@ -971,42 +989,16 @@ class Mirror:
                 self.db.execute("UPDATE thread SET comment_preview=?, comment_preview_updated_at=? WHERE id=?",
                                 (json.dumps(preview) if body else "", updated_at, thread_id))
 
-    def _replace(self, table: str, rows: list[dict], *, visibility_at_start: Optional[dict] = None) -> None:
+    def _replace(self, table: str, rows: list[dict], *, poll_number: Optional[int] = None) -> None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if table == "pr":
-                visibility = {r["key"]: (r["snapshot"], r["generation"]) for r in self.db.execute("SELECT key, snapshot, generation FROM pr_visibility")}
-                hidden = {key: value[0] for key, value in visibility.items()}
-                if visibility_at_start is not None:
-                    # Preserve the newer mirror row as well as its hide snapshot;
-                    # otherwise the next poll could compare against stale data.
-                    changed = {key for key, (_, generation) in visibility.items()
-                               if visibility_at_start.get(key) != generation}
-                    if changed:
-                        current = {r["key"]: dict(r) for r in self.db.execute("SELECT * FROM pr") if r["key"] in changed}
-                        rows = [current.get(row["key"], row) for row in rows]
-                        present = {row["key"] for row in rows}
-                        rows.extend(row for key, row in current.items() if key not in present)
-                else:
-                    changed = set()
-                login = self.meta("login")
-                for row in rows:
-                    if row["key"] not in hidden or row["key"] in changed:
-                        continue
-                    if row.get("state") in ("closed", "merged"):
-                        self.db.execute("DELETE FROM pr_visibility WHERE key=?", (row["key"],))
-                        continue
-                    try:
-                        before = json.loads(hidden[row["key"]] or "{}")
-                        after = json.loads(row.get("unhide_snapshot") or "{}")
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(before, dict) or not before or not isinstance(after, dict) or not after:
-                        continue
-                    for field in ("review", "ci", "review_requested"):
-                        after[field] = row.get(field)
-                    if pr_unhide_reasons(before, after, login):
-                        self.db.execute("DELETE FROM pr_visibility WHERE key=?", (row["key"],))
+                if poll_number is not None:
+                    if poll_number < self._f("pr_poll_written"):  # a poll that started later already landed
+                        self.db.execute("COMMIT")
+                        return
+                    self.set_meta(pr_poll_written=poll_number)
+                rows = self._apply_visibility(rows, poll_number)
             self.db.execute(f"DELETE FROM {table}")
             for r in rows:
                 self.db.execute(f"INSERT OR REPLACE INTO {table}({', '.join(r)}) VALUES({', '.join('?' * len(r))})",
@@ -1015,6 +1007,33 @@ class Mirror:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
+
+    def _apply_visibility(self, rows: list[dict], poll_number: Optional[int]) -> list[dict]:
+        """End the hides this poll has news for, inside the caller's transaction. A poll that started before the
+        hide says nothing about it: the hide and the row it was made on both stay."""
+        by_key = {row["key"]: row for row in rows}
+        for hide in self.db.execute("SELECT key, snapshot, after_poll FROM pr_visibility").fetchall():
+            key = hide["key"]
+            if poll_number is not None and hide["after_poll"] >= poll_number:
+                kept = self.db.execute("SELECT * FROM pr WHERE key=?", (key,)).fetchone()
+                if kept:
+                    by_key[key] = dict(kept)
+                continue
+            row = by_key.get(key)
+            if not row:
+                continue
+            try:
+                baseline = json.loads(hide["snapshot"] or "{}")
+                current = json.loads(row.get("unhide_snapshot") or "{}")
+            except (ValueError, TypeError):
+                baseline = current = {}
+            signals = {field: row.get(field) for field in HIDE_SIGNALS}
+            if row.get("state") in ("closed", "merged") or (
+                    baseline and current and pr_unhide_reasons(baseline, {**current, **signals}, self.meta("login"))):
+                self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,))
+            else:  # follow these, so failing or being asked again after a recovery counts as news
+                self.db.execute("UPDATE pr_visibility SET snapshot=? WHERE key=?", (json.dumps({**baseline, **signals}), key))
+        return list(by_key.values())
 
     def _replace_source(self, source: str, rows: list[dict]) -> None:
         """Atomically replace just one provider's rows without touching the other inbox."""
@@ -1062,7 +1081,7 @@ class Mirror:
             for key in dict.fromkeys(keys):
                 if not isinstance(key, str):
                     continue
-                row = self.db.execute("SELECT unhide_snapshot, ci, review, review_requested FROM pr WHERE key=?", (key,)).fetchone()
+                row = self.db.execute("SELECT unhide_snapshot, updated_at, ci, review, review_requested FROM pr WHERE key=?", (key,)).fetchone()
                 if not row:
                     continue
                 if hidden:
@@ -1072,9 +1091,9 @@ class Mirror:
                             snapshot = {}
                     except (ValueError, TypeError):
                         snapshot = {}
-                    snapshot.update({field: row[field] for field in ("ci", "review", "review_requested")})
-                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot, generation) VALUES(?, ?, ?)",
-                                            (key, json.dumps(snapshot), uuid.uuid4().hex)).rowcount
+                    snapshot.update({field: row[field] for field in ("updated_at", *HIDE_SIGNALS)})
+                    count = self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot, after_poll) VALUES(?, ?, ?)",
+                                            (key, json.dumps(snapshot), int(self._f("pr_poll_started")))).rowcount
                 else:
                     count = self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,)).rowcount
                 if count:
