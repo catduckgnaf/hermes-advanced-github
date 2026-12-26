@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- **Hide a pull request.** A Hide button on each pull request row in PRs waiting, PRs CI failing and PRs CI green, and **Hide all shown** beside the repository filter, with Undo. Hidden pull requests leave the list and the counts; All shows them dimmed with Unhide. Nothing changes on GitHub or Gitea.
+- A hidden pull request comes back when someone else comments or reviews, the review decision changes, your review is newly requested or CI turns to failing. It is remembered across restarts and dropped once the pull request is merged or closed.
+- With Gitea configured, hidden Gitea pull requests are checked with read-only requests, at most 10 per poll in turn.
+
 ## 0.3.0
 
 - **Filter by repository.** A list beside the categories shows one repository at a time: its threads, waiting pull requests and category counts. The choice is remembered on this computer. A name found on both GitHub and Gitea is listed once for each.

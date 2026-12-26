@@ -138,8 +138,8 @@ function CommentPanel({ ctx, repo, number, thread, preview }) {
   ] })
 }
 
-const visibilityKey = pr => pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null
-const visibilityTitle = 'Hide only in this local mirror; this does not change GitHub.'
+const visibilityKey = pr => pr?.key || (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null)
+const visibilityTitle = 'Hidden in this local mirror only. Nothing is changed, closed, muted or marked on GitHub or Gitea.'
 function VisibilityButton({ pr, change, busy }) {
   const key = visibilityKey(pr)
   return key && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: visibilityTitle,
@@ -173,7 +173,7 @@ function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visi
     })(),
     jsxs('div', { className: 'agh-actions', children: [
       jsx(Button, { size: 'sm', variant: 'outline', onClick: go, children: 'Open' }),
-      t.source === 'GitHub' && t.pr && VisibilityButton({ pr: t.pr, change: changeVisibility, busy: visibilityBusy }),
+      t.pr && VisibilityButton({ pr: t.pr, change: changeVisibility, busy: visibilityBusy }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
         title: t.source === 'Gitea' ? 'Remove it from this inbox until it changes (Gitea has no Done; a notification is marked read there)'
@@ -689,7 +689,7 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   const cats = (data?.categories || CATEGORIES).map(c => ({ id: c.id, label: per[c.id] ? `${c.label} ${per[c.id]}` : c.label }))
   const threads = (data?.threads || []).filter(t => (view === 'all' || !t.pr?.hidden) && (category === 'all' || (t.categories || []).includes(category)))
   const shownPrs = category === 'waiting' ? Object.values(data?.pull_requests || {}).flat().filter(pr => view === 'all' || !pr.hidden)
-    : threads.filter(t => t.source === 'GitHub').map(t => t.pr).filter(Boolean)
+    : threads.map(t => t.pr).filter(Boolean)
   const shownKeys = [...new Set(shownPrs.filter(pr => !pr.hidden).map(visibilityKey).filter(Boolean))]
   const hiddenPrs = category === 'waiting' ? Object.values(data?.pull_requests || {}).flat()
     : (data?.threads || []).filter(t => category === 'all' || (t.categories || []).includes(category)).map(t => t.pr).filter(Boolean)
@@ -723,7 +723,8 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
         changeVisibility, visibilityBusy: visibility.isPending }, `${t.id}:${t.updated_at}`)) })
   }
   return [jsx('div', { children: bar }, 'bar'), hiddenCount > 0 && jsx('div', { className: 'agh-foot', children:
-    `${hiddenCount} hidden. Switch to All to see and unhide them; hiding only changes this local mirror.` }, 'hidden-note'),
+    view === 'all' ? `${hiddenCount} hidden, shown dimmed. Hiding only changes this local mirror.`
+      : `${hiddenCount} hidden. Switch to All to see and unhide them; hiding only changes this local mirror.` }, 'hidden-note'),
     jsx('div', { children: body }, 'body')]
 }
 

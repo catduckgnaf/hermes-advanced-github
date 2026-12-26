@@ -23,6 +23,10 @@ rows = "".join(
     f'<div class="row"><div class="t"><span class="dot"></span>{t}</div>'
     f'<div class="m">{"".join(chip(*c) for c in chips)}<span class="meta">{meta}</span></div>'
     f'<div class="b"><span class="btn on">Open</span><span class="btn">Mark read</span><span class="btn">Done</span><span class="btn">Unsubscribe</span></div></div>'
+    if ("PR", "") not in chips else
+    f'<div class="row"><div class="t"><span class="dot"></span>{t}</div>'
+    f'<div class="m">{"".join(chip(*c) for c in chips)}<span class="meta">{meta}</span></div>'
+    f'<div class="b"><span class="btn on">Open</span><span class="btn">Hide</span><span class="btn">Mark read</span><span class="btn">Done</span><span class="btn">Unsubscribe</span></div></div>'
     for t, chips, meta in ROWS)
 
 HTML = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
@@ -62,7 +66,8 @@ body{{width:{W}px;height:{H}px;background:#0d0d10;color:#e8e6ef;font-family:'Seg
 <div class="head"><h1>GitHub</h1><span class="sub">@you · 5 unread · checked 20 sec. ago</span><span class="ref">Refresh</span>
 <div class="seg"><span class="on">Unread</span><span>All</span></div></div>
 <div class="bar"><div class="tabs"><span class="on">All 5</span><span>Comments 1</span><span>Issues 1</span><span>PRs CI failing 1</span><span>PRs CI green 2</span><span>PRs waiting 4</span></div></div>
-<div class="mark">Mark all read</div>{rows}
+<div class="mark">All repositories &#9662; &nbsp;&nbsp;&nbsp; Hide all shown &nbsp;&nbsp;&nbsp; Mark all read</div>
+<div class="foot" style="margin:0 0 0 10px">2 hidden. Switch to All to see and unhide them; hiding only changes this local mirror.</div>{rows}
 <div class="foot">GitHub has no webhook for notifications, so the gateway checks every 60s or so. Read, Done and Unsubscribe change your inbox on github.com too.</div>
 </div></body></html>"""
 

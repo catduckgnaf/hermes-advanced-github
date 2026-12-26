@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 import urllib.error
@@ -35,6 +36,7 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
+GITEA_HIDDEN_PER_POLL = 10  # hidden Gitea pull requests checked per poll; the rest take their turn
 PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest preview
 PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
 PREVIEW_BODY_CHARS = 400  # stored per preview; the page shows 280 and needs to know when it cut
@@ -44,6 +46,7 @@ THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PR_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/pulls/(\d+)$")
 ISSUE_API_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)/issues/(\d+)$")
+GITEA_PR_RE = re.compile(r"/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pulls|issues)/(\d{1,9})$")
 DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ignored_repositories": "",
             # Automatic local cleanup for already-read inbox threads (0 disables each limit; local mirror only).
             "read_cleanup_max_age_days": 0, "read_cleanup_max_items": 0,
@@ -101,7 +104,8 @@ ADDED_COLUMNS = {
                "comment_preview_updated_at": "REAL"},
     "pr": {"in_my_repos": "INTEGER NOT NULL DEFAULT 0", "comments": "TEXT NOT NULL DEFAULT '[]'",
            "comments_updated_at": "REAL NOT NULL DEFAULT 0", "unhide_snapshot": "TEXT NOT NULL DEFAULT '{}'"},
-    "pr_visibility": {"snapshot": "TEXT NOT NULL DEFAULT '{}'", "after_poll": "INTEGER NOT NULL DEFAULT 0"},
+    "pr_visibility": {"snapshot": "TEXT NOT NULL DEFAULT '{}'", "after_poll": "INTEGER NOT NULL DEFAULT 0",
+                      "checked": "INTEGER NOT NULL DEFAULT 0"},
 }
 
 PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft reviewDecision updatedAt
@@ -629,6 +633,19 @@ def pr_key_of(api_url: str) -> str:
     return f"{m.group(1)}/{m.group(2)}#{m.group(3)}" if m else ""
 
 
+def gitea_pr_key(t: dict) -> str:
+    """``gitea:owner/repo#N`` for a Gitea row about a pull request (its notification or an Actions run), else ``""``."""
+    if t.get("source") != "Gitea" or t.get("type") not in ("Pull", "WorkflowRun"):
+        return ""
+    match = GITEA_PR_RE.search(t.get("api_url") or "")
+    return f"gitea:{match.group(1)}#{int(match.group(2))}" if match else ""
+
+
+def thread_pr_key(t: dict) -> str:
+    """The key a thread's pull request is hidden under, whichever service it is from."""
+    return gitea_pr_key(t) or pr_key_of(t.get("api_url") or "")
+
+
 # --------------------------------------------------------------------------- the mirror
 
 def credential_mark(*parts: str) -> str:
@@ -707,7 +724,7 @@ class Mirror:
 
     def status(self) -> dict:
         return {"last_poll": self._f("last_poll") or None, "last_ok": self._f("last_ok") or None,
-                "sources": self.sources(), "pr_visibility_limitations": ["Gitea activity does not automatically unhide pull requests."],
+                "sources": self.sources(),
                 "error": self.meta("error") or self.meta("gitea_error") or None, "login": self.meta("login") or None,
                 "interval": int(self._f("interval") or MIN_POLL), "prs_at": self._f("prs_at") or None}
 
@@ -787,6 +804,7 @@ class Mirror:
                             self.set_meta(gitea_login=gitea.login(api_url, self.gitea_token), gitea_login_for=mark)
                         except gitea.GiteaError:
                             pass
+                    self._check_hidden_gitea(api_url)
                 except gitea.GiteaError as exc:
                     self.set_meta(gitea_error=str(exc))
             else:
@@ -797,6 +815,49 @@ class Mirror:
             raise
         self.set_meta(error="", last_ok=now)
         return "changed" if self._signature() != before else "unchanged"
+
+    def _check_hidden_gitea(self, api_url: str) -> None:
+        """Ask Gitea about pull requests that are hidden right now, ``GITEA_HIDDEN_PER_POLL`` at a time, the ones
+        waiting longest first. A check that fails changes nothing and is repeated on a later turn."""
+        login = self.meta("gitea_login")
+        if not login:  # without it the user's own activity cannot be told from anyone else's
+            return
+        due = self.db.execute("SELECT key, snapshot FROM pr_visibility WHERE key LIKE 'gitea:%' "
+                              "ORDER BY checked, key LIMIT ?", (GITEA_HIDDEN_PER_POLL,)).fetchall()
+        for hide in due:
+            key, stored = hide["key"], hide["snapshot"]
+            self.db.execute("UPDATE pr_visibility SET checked=(SELECT MAX(checked) FROM pr_visibility) + 1 "
+                            "WHERE key=?", (key,))
+            repo, _, number = key.removeprefix("gitea:").rpartition("#")
+            try:
+                baseline = json.loads(stored)
+                since = float(baseline["updated_at"])
+                seen = gitea.pull_signals(api_url, repo, int(number), self.gitea_token, login, since,
+                                          baseline.get("review_comments"))
+            except (gitea.GiteaError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                # Said on the page: a token that lacks a scope would otherwise leave it hidden without a word.
+                self.set_meta(gitea_error=f"Hidden pull request {repo}#{number} could not be checked: {exc}"[:300])
+                continue
+            # ``snapshot=?``: a hide undone, made again or checked by another poll meanwhile is left alone.
+            if seen["state"] != "open":
+                self.db.execute("DELETE FROM pr_visibility WHERE key=? AND snapshot=?", (key, stored))
+                continue
+            current = {field: seen[field] for field in ("activity", *HIDE_SIGNALS)}
+            old = baseline
+            if not baseline.get("checked"):
+                # First look since the hide: nothing was stored from Gitea yet, so what is dated after it is news.
+                old = {"activity": {}, "updated_at": since - 1,
+                       "review": seen["review_at_hide"],
+                       "review_requested": seen["review_requested"] and seen["requested_at"] < since,
+                       "ci": "failure" if baseline.get("ci") == "failure" or seen["ci_failed_at"] < since else ""}
+                current["activity"] = {a: t for a, t in seen["activity"].items() if (_ts(t) or 0) >= int(since)}
+            if pr_unhide_reasons(old, current, login):
+                self.db.execute("DELETE FROM pr_visibility WHERE key=? AND snapshot=?", (key, stored))
+                continue
+            activity = {**(baseline.get("activity") or {}), **seen["activity"]}
+            self.db.execute("UPDATE pr_visibility SET snapshot=? WHERE key=? AND snapshot=?", (json.dumps({
+                **baseline, **current, "activity": activity, "review_comments": seen["review_comments"],
+                "checked": True}), key, stored))
 
     def _poll_inbox(self, now: float, force: bool) -> str:
         mark = credential_mark("github", self.env_token or "")
@@ -1022,7 +1083,8 @@ class Mirror:
         hide, or got no answer for the pull request, says nothing about it: the hide and its row both stay, since
         without the row it could be neither polled nor unhidden."""
         by_key = {row["key"]: row for row in rows}
-        for hide in self.db.execute("SELECT key, snapshot, after_poll FROM pr_visibility").fetchall():
+        for hide in self.db.execute("SELECT key, snapshot, after_poll FROM pr_visibility "
+                                    "WHERE key NOT LIKE 'gitea:%'").fetchall():
             key = hide["key"]
             row = by_key.get(key)
             if not row or (poll_number is not None and hide["after_poll"] >= poll_number):
@@ -1089,6 +1151,10 @@ class Mirror:
             for key in dict.fromkeys(keys):
                 if not isinstance(key, str):
                     continue
+                if key.startswith("gitea:"):
+                    if self._set_gitea_visibility(key, hidden):
+                        changed.append(key)
+                    continue
                 row = self.db.execute("SELECT unhide_snapshot, updated_at, ci, review, review_requested FROM pr WHERE key=?", (key,)).fetchone()
                 if not row:
                     continue
@@ -1111,6 +1177,22 @@ class Mirror:
             self.db.execute("ROLLBACK")
             raise
         return changed
+
+    def _set_gitea_visibility(self, key: str, hidden: bool) -> bool:
+        """Hide or show one Gitea pull request, inside the caller's transaction. Nothing is asked of Gitea here:
+        the time of the hide and the newest mirrored run are what later checks are compared with."""
+        if not hidden:
+            return self.db.execute("DELETE FROM pr_visibility WHERE key=?", (key,)).rowcount > 0
+        rows = [dict(r) for r in self.db.execute(
+            "SELECT source, type, api_url, reason FROM thread WHERE source='Gitea' ORDER BY updated_at DESC")]
+        rows = [r for r in rows if gitea_pr_key(r) == key]
+        if not rows:
+            return False
+        run = next((r["reason"] for r in rows if r["type"] == "WorkflowRun"), "")
+        snapshot = {"id": secrets.token_hex(8), "updated_at": self.clock(),
+                    "ci": "failure" if run in ("failure", "timed_out") else run}
+        return self.db.execute("INSERT OR IGNORE INTO pr_visibility(key, snapshot) VALUES(?, ?)",
+                               (key, json.dumps(snapshot))).rowcount > 0
 
     def prs(self) -> dict[str, dict]:
         hidden = self.hidden_pr_keys()
@@ -1233,6 +1315,7 @@ class Mirror:
     def threads(self, view: str = "unread", category: str = "all") -> list[dict]:
         """Inbox threads, newest first, each with its categories and (for a pull request) its state and CI."""
         prs = self.prs()
+        hidden = self.hidden_pr_keys()
         where = "unread=1" if view == "unread" else "1"
         out = []
         for r in self.db.execute(f"SELECT * FROM thread WHERE {where} ORDER BY updated_at DESC"):
@@ -1249,6 +1332,9 @@ class Mirror:
                 d["pr"]["hidden"] = bool(pr.get("hidden"))
                 d["pr"]["mine"] = bool(pr.get("mine"))
                 d["pr"]["in_my_repos"] = bool(pr.get("in_my_repos"))
+            key = gitea_pr_key(d)
+            if key:  # only what hiding needs: the mirror holds no state or CI for a Gitea pull request
+                d["pr"] = {"key": key, "repo": d["repo"], "number": int(key.rpartition("#")[2]), "hidden": key in hidden}
             d["categories"] = categories(d, prs)
             cached = (prs.get(d["pr_key"] or "") or {}) if d["source"] == "GitHub" else {}
             d["comment_preview"] = ([json.loads(d["comment_preview"])] if d.get("comment_preview") else
@@ -1275,11 +1361,12 @@ class Mirror:
 
     def counts(self) -> dict:
         prs = self.prs()
+        hidden = self.hidden_pr_keys()
         per = {c: 0 for c in CATEGORIES}
         total = 0
         for r in self.db.execute("SELECT * FROM thread"):
             d = dict(r)
-            if is_ignored_repo(self.conf, d["repo"]) or (prs.get(pr_key_of(d["api_url"])) or {}).get("hidden"):
+            if is_ignored_repo(self.conf, d["repo"]) or thread_pr_key(d) in hidden:
                 continue
             total += 1
             if d["unread"]:
