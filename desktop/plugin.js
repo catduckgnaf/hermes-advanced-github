@@ -691,6 +691,9 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   const shownPrs = category === 'waiting' ? Object.values(data?.pull_requests || {}).flat().filter(pr => view === 'all' || !pr.hidden)
     : threads.filter(t => t.source === 'GitHub').map(t => t.pr).filter(Boolean)
   const shownKeys = [...new Set(shownPrs.filter(pr => !pr.hidden).map(visibilityKey).filter(Boolean))]
+  const hiddenPrs = category === 'waiting' ? Object.values(data?.pull_requests || {}).flat()
+    : (data?.threads || []).filter(t => category === 'all' || (t.categories || []).includes(category)).map(t => t.pr).filter(Boolean)
+  const hiddenCount = new Set(hiddenPrs.filter(pr => pr.hidden).map(visibilityKey).filter(Boolean)).size
 
   const bar = jsxs('div', { className: 'agh-bar', children: [
     jsx(SegmentedControl, { value: category, onChange: setCategory, options: cats }),
@@ -719,8 +722,8 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
       jsx(Thread, { ctx, t, multi, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b),
         changeVisibility, visibilityBusy: visibility.isPending }, `${t.id}:${t.updated_at}`)) })
   }
-  return [jsx('div', { children: bar }, 'bar'), jsx('div', { className: 'agh-foot', children:
-    'Hidden pull requests are excluded from Unread and counts. Switch to All to see and unhide them; hiding only changes this local mirror.' }, 'hidden-note'),
+  return [jsx('div', { children: bar }, 'bar'), hiddenCount > 0 && jsx('div', { className: 'agh-foot', children:
+    `${hiddenCount} hidden. Switch to All to see and unhide them; hiding only changes this local mirror.` }, 'hidden-note'),
     jsx('div', { children: body }, 'body')]
 }
 
