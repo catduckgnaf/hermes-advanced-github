@@ -85,3 +85,18 @@ def test_a_hide_follows_the_shared_mirror_setting(tmp_path, monkeypatch, shared)
         first.set_pr_visibility([KEY], True)
     with open_as("two") as second:
         assert (KEY in second.hidden_pr_keys()) is shared
+
+
+@pytest.mark.parametrize("recorded, comes_back", [(True, True), (False, False)])
+def test_activity_in_the_same_second_as_the_hidden_update(gh, monkeypatch, recorded, comes_back):
+    """Someone else in that second is news when the hide recorded activity. A row with none recorded cannot tell."""
+    second = node()["updatedAt"]
+    first = {"createdAt": second, "author": {"login": "colleague"}, "body": "text"}
+    before = node(comments={"nodes": [first]}) if recorded else node()
+    after = node(comments={"nodes": [first, {**first, "author": {"login": "reviewer"}}]})
+    assert hide_then_poll(gh[1], monkeypatch, before, after) is comes_back
+
+
+def test_activity_already_recorded_in_that_second_stays_hidden(gh, monkeypatch):
+    seen = node(comments={"nodes": [{"createdAt": node()["updatedAt"], "author": {"login": "colleague"}}]})
+    assert not hide_then_poll(gh[1], monkeypatch, seen, seen)

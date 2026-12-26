@@ -517,10 +517,15 @@ def pr_unhide_reasons(old: Optional[dict], current: dict, login: Optional[str]) 
         if not me:
             return False
         before = old.get(field) or {}
+        updated = old.get("updated_at") or 0
         for author, timestamp in (current.get(field) or {}).items():
+            when = _ts(timestamp) or 0
+            if author.casefold() == me or when <= (_ts(before.get(author)) or 0):
+                continue
             # Activity can be old yet first seen now (a migrated row, a thread page that failed), so it must
-            # also be later than the pull request's own last update when it was hidden.
-            if author.casefold() != me and (_ts(timestamp) or 0) > max(_ts(before.get(author)) or 0, old.get("updated_at") or 0):
+            # also be later than the pull request's own last update when it was hidden. GitHub stamps that
+            # update with the event's second, so where activity was recorded, another event in it is new.
+            if when > updated or (before and when == updated):
                 return True
         return False
 
