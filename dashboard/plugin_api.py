@@ -122,6 +122,7 @@ class RunStart(BaseModel):
     number: int = Field(ge=1, le=10_000_000)
     account: Optional[str] = Field(default=None, max_length=40)
     retry: bool = False
+    confirmed: bool = False
 
 
 class RunReport(BaseModel):
@@ -144,7 +145,31 @@ class RunRef(BaseModel):
 
 @router.post("/run-start")
 def run_start(body: RunStart) -> dict:
-    return _service().run_start(body.action, body.repo, body.number, body.account, body.retry)
+    return _service().run_start(body.action, body.repo, body.number, body.account, body.retry,
+                                confirmed=body.confirmed)
+
+
+class ChatRef(BaseModel):
+    repo: str = Field(min_length=3, max_length=140)
+    number: int = Field(ge=1, le=10_000_000)
+    head: str = Field(min_length=40, max_length=40)
+    profile: str = Field(min_length=1, max_length=64)
+    session_id: str = Field(min_length=1, max_length=160)
+    sent: bool = False
+    forget: bool = False
+
+
+# Review locally: /local-review plans a visible chat and /local-review-record remembers it. Neither writes to GitHub.
+
+@router.post("/local-review")
+def local_review(body: PrRef) -> dict:
+    return _service().local_review(body.repo, body.number)
+
+
+@router.post("/local-review-record")
+def local_review_record(body: ChatRef) -> dict:
+    return _service().local_review_record(body.repo, body.number, body.head, body.profile, body.session_id,
+                                          body.sent, body.forget)
 
 
 @router.get("/runs")

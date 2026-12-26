@@ -6,7 +6,7 @@ import os, pathlib, subprocess, tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 EDGE = os.environ.get("EDGE", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-W, H = 1600, 800
+W, H = 1600, 900
 
 ROWS = [
     ("Fix flaky upload test on Windows runners", [("PR", ""), ("CI failing", "red"), ("Changes requested", "red")], "acme/api · review requested · 2 min. ago"),
@@ -19,6 +19,13 @@ ROWS = [
 def chip(label, tone):
     return f'<span class="chip {tone}">{label}</span>'
 
+def review_buttons(meta):
+    """The "Both buttons" setting: Review locally comes first on a repository you do not own, and posting says so."""
+    local = '<span class="btn on">Review locally</span>'
+    if meta.startswith("you/"):
+        return f'<span class="btn on">Review as review-bot</span>{local}<span class="btn">Merge</span>'
+    return f'{local}<span class="btn on">Post review as review-bot</span>'
+
 rows = "".join(
     f'<div class="row"><div class="t"><span class="dot"></span>{t}</div>'
     f'<div class="m">{"".join(chip(*c) for c in chips)}<span class="meta">{meta}</span></div>'
@@ -26,7 +33,8 @@ rows = "".join(
     if ("PR", "") not in chips else
     f'<div class="row"><div class="t"><span class="dot"></span>{t}</div>'
     f'<div class="m">{"".join(chip(*c) for c in chips)}<span class="meta">{meta}</span></div>'
-    f'<div class="b"><span class="btn on">Open</span><span class="btn">Hide</span><span class="btn">Mark read</span><span class="btn">Done</span><span class="btn">Unsubscribe</span></div></div>'
+    f'<div class="b"><span class="btn on">Open</span><span class="btn">Hide</span><span class="btn">Mark read</span><span class="btn">Done</span><span class="btn">Unsubscribe</span></div>'
+    f'<div class="b">{review_buttons(meta)}</div></div>'
     for t, chips, meta in ROWS)
 
 HTML = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>

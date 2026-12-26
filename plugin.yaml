@@ -1,7 +1,7 @@
 name: advanced-github
 label: Advanced GitHub
 kind: standalone
-version: 0.3.1
+version: 0.3.2
 author: catduck
 homepage: https://github.com/catduckgnaf/hermes-advanced-github
 image: https://raw.githubusercontent.com/catduckgnaf/hermes-advanced-github/main/assets/catalog-banner.png
@@ -87,6 +87,18 @@ config_schema:
     label: Profile that runs reviews
     description: The Hermes profile a Review request is sent to.
     default: coding
+  own_repo_review:
+    type: string
+    label: "Review button: your own repositories"
+    description: "post (default) starts a background review that posts to GitHub; local reviews in a chat you can talk to; both shows both buttons."
+    choices: [post, local, both]
+    default: post
+  outside_repo_review:
+    type: string
+    label: "Review button: repositories you do not own"
+    description: "post (default) starts a background review that posts to GitHub, after you confirm; local reviews in a chat you can talk to; both shows both buttons, Review locally first."
+    choices: [post, local, both]
+    default: post
   merge_method:
     type: string
     label: Merge method
