@@ -313,15 +313,32 @@ function ask(route, profile, method, params) {
   return host.requestProfile(route, method, { ...params, profile })
 }
 
-// Feature detection from the gateway's own capability list, never by trying and seeing. Unlike the session and
-// prompt calls, this one names no profile on purpose: runtime.describe takes no params and the gateway refuses any
-// key, profile included. The route already dials its own profile, and the capability list is the gateway's own.
-async function detach(route) {
+// The capability list of the gateway that serves this route. runtime.describe takes no params, but Desktop adds
+// `profile` to every call for a profile that shares the window's socket, and the gateway refuses that. Only then the
+// window's own socket is asked, without a profile: it must be on the route's connection, and it must take a read that
+// names the profile (a gateway refuses a profile it does not serve), so another gateway's answer never counts.
+async function describe(route, profile) {
+  try {
+    return await host.requestProfile(route, 'runtime.describe', {})
+  } catch (err) {
+    const added = err?.data?.reason === 'invalid_params' && err.data.fields?.includes?.('profile')
+    const here = host.state?.connectionId?.get?.() === route.connectionId
+    const socket = added && here && typeof host.getGateway === 'function' ? host.getGateway() : null
+    if (!socket) throw err
+    const info = await socket.request('runtime.describe', {})
+    await socket.request('session.list', { limit: 1, profile })
+    return info
+  }
+}
+
+// Feature detection from the gateway's own capability list, never by trying and seeing. A refused or failed check is
+// never support.
+async function detach(route, profile) {
   let info
   try {
-    info = await host.requestProfile(route, 'runtime.describe', {})
-  } catch {
-    throw new Unsupported('The gateway did not describe its capabilities, so nothing was started.')
+    info = await describe(route, profile)
+  } catch (err) {
+    throw new Unsupported(`The gateway did not describe its capabilities, so nothing was started (${err?.message || 'no answer'}).`)
   }
   if (!Array.isArray(info?.capabilities) || !info.capabilities.includes(CAPABILITY)) {
     throw new Unsupported('This gateway cannot run work in the background (no durable admission), so nothing was started.')
@@ -471,7 +488,7 @@ async function launch(ctx, started) {
     const profile = target.profile
     const route = await routeFor(profile)
     let live = route
-    await detach(route)
+    await detach(route, profile)
     release = await hold(route)
     let where = null
     let note = ''
@@ -484,7 +501,7 @@ async function launch(ctx, started) {
       used = target.type === 'session' ? plan.fallback.profile : profile
       if (used !== profile) {
         const fb = await routeFor(used)
-        await detach(fb)
+        await detach(fb, used)
         release?.()
         release = await hold(fb)
         live = fb

@@ -529,12 +529,15 @@ import plugin, { __t } from './plugin.mjs'
 import { host, queryClient } from './sdk.mjs'
 const out = {}
 const FORBIDDEN = ['composer', 'newChat', 'navigate']
-let calls, notes, restCalls, scripted
+let calls, notes, restCalls, scripted, sock
+const refusal = (reason, fields) => Object.assign(new Error(reason), { code: 4001, data: { reason, ...(fields ? { fields } : {}) } })
 const unscoped = []   // every session or prompt call, across all scenarios, that did not name its profile
 const reset = (over = {}) => {
   calls = []; notes = []; restCalls = []
   scripted = { receipts: [{ status: 'started' }], capabilities: ['durable-admission-v1', 'event-replay-v1'], routes: [{ connectionId: 'c1', mode: 'local', profile: 'coding', targetProfile: 'coding' },
-    { connectionId: 'c1', mode: 'local', profile: 'work', targetProfile: 'work' }], fail: {}, seen: 0, ...over }
+    { connectionId: 'c1', mode: 'local', profile: 'work', targetProfile: 'work' }], fail: {}, seen: 0,
+    // By default both profiles share the window's socket, as on a one-gateway install.
+    primary: 'default', own: [], served: ['coding', 'work'], windowServes: null, windowConnection: 'c1', ...over }
   host.notified = notes
   host.navigated = 0; host.opened = []
   host.composer = new Proxy({}, { get() { host.foreground = (host.foreground || 0) + 1; return () => false } })
@@ -543,12 +546,20 @@ const reset = (over = {}) => {
   host.openSession = (sid, o) => { host.opened.push([sid, o]); return Promise.resolve() }
   host.profileRoutes = async () => scripted.routes
   host.retainProfile = async () => { calls.push(['retain']); return () => calls.push(['release']) }
-  host.requestProfile = async (route, method, params) => {
-    calls.push([method, params, route.profile])
-    if (/^(session|prompt)\./.test(method) && params?.profile !== route.profile) unscoped.push([method, params?.profile, route.profile])
+  // Desktop (apps/desktop/src/store/gateway.ts, requestGatewayForAgent) adds `profile` to every call for a profile
+  // that rides the window's primary socket without being the primary profile, and the gateway refuses any param on
+  // runtime.describe (and a profile it does not serve). `sock` records what goes over the window's own socket.
+  sock = []
+  const gateway = async (served, method, params) => {
     if (scripted.fail[method]) throw new Error(scripted.fail[method])
     if (scripted.failTimes?.[method] > 0) { scripted.failTimes[method]--; throw new Error('socket closed') }
-    if (method === 'runtime.describe') return { capabilities: scripted.capabilities }
+    if (method === 'runtime.describe') {
+      const extra = Object.keys(params)
+      if (extra.length) throw refusal('invalid_params', extra)
+      return { capabilities: scripted.capabilities }
+    }
+    if (params.profile && !served.includes(params.profile)) throw refusal('profile_mismatch')
+    if (method === 'session.list') return { sessions: [] }
     if (method === 'session.create') return { session_id: 'hidden-1' }
     if (method === 'session.resume') return { session_id: params.session_id }
     if (method === 'prompt.submit') return { admission_id: 'adm-1', status: 'queued' }
@@ -556,6 +567,17 @@ const reset = (over = {}) => {
     if (method === 'prompt.receipt') return scripted.receipts.length > 1 ? scripted.receipts.shift() : scripted.receipts[0]
     return {}
   }
+  host.requestProfile = async (route, method, params = {}) => {
+    calls.push([method, params, route.profile])
+    if (/^(session|prompt)\./.test(method) && params.profile !== route.profile) unscoped.push([method, params.profile, route.profile])
+    const rides = route.profile !== scripted.primary && !scripted.own.includes(route.profile)
+    return gateway(scripted.served, method, rides ? { ...params, profile: route.profile } : params)
+  }
+  host.getGateway = () => ({ request: async (method, params = {}) => {
+    sock.push([method, params])
+    return gateway(scripted.windowServes || scripted.served, method, params)
+  } })
+  host.state = { connectionId: { get: () => scripted.windowConnection } }
   host.foreground = 0
 }
 let hang = true   // the receipt loop waits forever between polls unless a test wants it to run to the end
@@ -591,18 +613,32 @@ out.reviewCalls = calls.filter(c => !['retain', 'release', 'prompt.receipt'].inc
 out.reviewForeground = foreground()
 out.reviewReports = reports().filter(r => r.session_id && String(r.detail).startsWith('Sent')).map(r => [r.state, r.session_id, r.admission_id, r.profile])
 
+out.reviewSocket = sock
+
+// ---- the capability check: which gateway answers, and when nothing is asked of the window's socket -------------
+for (const [name, over] of [['ownSocket', { own: ['coding'] }], ['primaryProfile', { primary: 'coding' }],
+  ['otherConnection', { windowConnection: 'c2' }], ['notServed', { windowServes: ['default'] }],
+  ['unrelated', { own: ['coding'], fail: { 'runtime.describe': 'gateway on fire' } }],
+  ['noWindowSocket', {}]]) {
+  reset(over)
+  if (name === 'noWindowSocket') host.getGateway = undefined
+  const res = await launch(ctx(), { run: run(), plan: plan({ type: 'profile', profile: 'coding' }) })
+  out[name] = { ok: res.ok, why: res.why, socket: sock.map(c => c[0]),
+    sent: methods().filter(m => m === 'session.create' || m === 'prompt.submit'), last: reports().at(-1) }
+}
+
 // ---- the recorded session: resumed in the background, no new session ---------------------------------------
 reset()
 out.origin = await launch(ctx(), { run: run({ action: 'work' }), plan: plan({ type: 'session', session_id: 'sess-9', profile: 'work' }, { kind: 'agent' }) })
 out.originMethods = methods().filter(m => !['retain', 'release', 'prompt.receipt'].includes(m))
-out.originSubmit = calls.find(c => c[0] === 'prompt.submit')[1]
+out.originSubmit = calls.find(c => c[0] === 'prompt.submit')?.[1]
 out.originForeground = foreground()
 
 // ---- the recorded session cannot be used: fallback profile, still background, and it says so ---------------
 reset({ fail: { 'session.resume': 'session gone' } })
 out.fallback = await launch(ctx(), { run: run({ action: 'work' }), plan: plan({ type: 'session', session_id: 'sess-9', profile: 'work' }, { kind: 'agent' }) })
 out.fallbackCalls = calls.filter(c => ['session.resume', 'session.create', 'prompt.submit'].includes(c[0])).map(c => [c[0], c[2]])
-out.fallbackDetail = reports().find(r => r.session_id).detail
+out.fallbackDetail = reports().find(r => r.session_id)?.detail
 out.fallbackForeground = foreground()
 
 // ---- no supported background API: refuse, send nothing, no foreground fallback ------------------------------
@@ -816,6 +852,31 @@ def test_without_a_supported_background_api_nothing_is_sent_and_there_is_no_fore
     assert got["ok"] is False and got["foreground"] == 0
     assert not {"session.create", "session.resume", "prompt.submit"} & set(got["methods"])
     assert got["reports"] and got["reports"][-1][0] == "failed" and got["reports"][-1][1]
+
+
+@needs_node
+def test_a_profile_sharing_the_window_socket_is_described_there_and_proven_served(page):
+    # Desktop adds `profile` to runtime.describe for this profile and the gateway refuses it (0.3.3 sent nothing).
+    assert page["reviewSocket"] == [["runtime.describe", {}], ["session.list", {"limit": 1, "profile": "coding"}]]
+
+
+@needs_node
+@pytest.mark.parametrize("name", ["ownSocket", "primaryProfile"])
+def test_a_profile_with_no_added_param_is_described_on_its_own_route(page, name):
+    assert page[name]["ok"] is True and page[name]["socket"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("name,socket,error", [
+    ("otherConnection", [], "invalid_params"),
+    ("notServed", ["runtime.describe", "session.list"], "profile_mismatch"),
+    ("unrelated", [], "gateway on fire"),
+    ("noWindowSocket", [], "invalid_params")])
+def test_any_other_answer_stays_a_refusal_and_shows_the_gateway_error(page, name, socket, error):
+    got = page[name]
+    assert got["ok"] is False and got["sent"] == [] and got["socket"] == socket
+    assert got["why"] == f"The gateway did not describe its capabilities, so nothing was started ({error})."
+    assert got["last"]["state"] == "failed" and got["last"]["detail"] == got["why"]
 
 
 @needs_node
