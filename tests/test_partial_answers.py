@@ -104,9 +104,9 @@ def test_too_large_a_request_is_asked_again_in_smaller_pages(env, status_502):
     fake.mine = mine(60)
     fake.capacity, fake.status_502 = 16, status_502
     m.poll()
-    assert mirrored(m) == 50    # the same newest fifty per search as before
+    assert mirrored(m) == 50    # the same fifty per search as before
     assert m.status()["error"] is None
-    assert max(fake.asked) <= 60 and fake.asked[-1] <= 16
+    assert fake.asked[0] == 75 and fake.asked[-1] <= 16
 
 
 def test_a_pull_request_that_is_gone_does_not_stop_the_others(env):
