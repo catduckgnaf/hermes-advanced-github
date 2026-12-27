@@ -118,6 +118,15 @@ def test_the_choice_is_remembered_and_a_bad_one_is_ignored(page):
     assert page["asks"] == ["/items?view=unread&category=all", ["advanced-github", "items", "unread"]]
 
 
+def test_bulk_actions_continue_after_a_thrown_request_and_invalidate():
+    loop = re.search(r"const runBulk = async action => \\{(?P<body>.*?)\\n  \\}", SRC, re.S).group("body")
+    assert "try {" in loop and "catch (err)" in loop
+    assert "host.notifyError(err" in loop
+    assert loop.index("catch (err)") < loop.index("queryClient.invalidateQueries")
+
+
+
+
 # These exercises render the real inbox and its row components, not an imitation
 # of the visibility filtering. The fake server returns only keys it changed.
 VISIBILITY_HARNESS = r"""

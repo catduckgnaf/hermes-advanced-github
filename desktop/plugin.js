@@ -905,8 +905,12 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   const runBulk = async action => {
     const rows = action === 'read' ? selectedThreads.filter(t => t.unread) : selectedThreads
     for (const t of rows) {
-      const res = await ctx.rest('/act', { method: 'POST', body: { thread: t.id, action } })
-      if (!res?.ok) host.notify({ kind: 'error', message: res?.message || `Could not mark ${t.repo}#${selectable(t).number} ${action}.` })
+      try {
+        const res = await ctx.rest('/act', { method: 'POST', body: { thread: t.id, action } })
+        if (!res?.ok) host.notify({ kind: 'error', message: res?.message || `Could not mark ${t.repo}#${selectable(t).number} ${action}.` })
+      } catch (err) {
+        host.notifyError(err, `Could not mark ${t.repo}#${selectable(t).number} ${action}.`)
+      }
     }
     queryClient.invalidateQueries({ queryKey: KEY })
   }
