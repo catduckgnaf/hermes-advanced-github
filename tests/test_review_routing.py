@@ -359,7 +359,7 @@ def test_the_page_sends_through_supported_apis_only():
     # Review and Work on comments run detached: no chat opens, nothing navigates, the composer is never used
     for foreground in ("host.composer", "host.newChat(", "host.navigate(PATH"):
         assert foreground not in js.split("function PrActions")[0].split("// Review and agent work")[1], foreground
-    assert js.count("host.openSession(") == 2 and "function openResult" in js  # Open result, and Review locally
+    assert js.count("host.openSession(") == 3 and "function openResult" in js  # result, local review and selected-item draft
     assert "host.requestProfile(" in js and "'/run-start'" in js
     assert "Work on comments" in js and "`Review as ${target}`" in js
     assert "className: 'agh-review-button'" in js

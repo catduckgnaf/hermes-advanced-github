@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5
+
+- Select issue and pull request notifications, plus GitHub pull requests waiting, to open one visible chat in the configured fallback profile. The backend builds one ordered prompt from items still in the mirror; the prompt is placed in the chat as an editable draft, not sent.
+- Mark selected notifications read or done, or clear the selection. Changing category, repository or view clears selected items. Chats are limited to 10 items.
+
 ## 0.3.4
 
 - **Work on comments and Review start again for a profile that shares the window's connection.** Hermes Desktop adds the profile name to the capability check there, the gateway refuses it, and nothing was sent ("The gateway did not describe its capabilities"). On that one refusal the page now asks over the window's own connection, then confirms with a one-row session list that the gateway serves the profile. Retry and automatic sends use the same check.

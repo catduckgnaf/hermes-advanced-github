@@ -511,10 +511,10 @@ def test_routes_and_manifest(env):
 def test_the_page_never_uses_the_foreground_chat():
     for brittle in ("host.newChat", "dispatchEvent", "querySelector", "KeyboardEvent"):
         assert brittle not in SRC, brittle
-    # The composer and a second openSession belong to Review locally only, never to a background run.
+    # The composer and visible session opens belong to explicit local chats only, never to a background run.
     chat = SRC.split("// Review locally:")[1].split("// Review and agent work")[0]
     assert "host.composer" not in SRC.replace(chat, "")
-    assert SRC.count("host.openSession(") == 2 and "host.openSession(" in chat and "function openResult" in SRC
+    assert SRC.count("host.openSession(") == 3 and "host.openSession(" in chat and "function openResult" in SRC
     run_code = SRC.split("// Review and agent work")[1].split("function PrActions")[0]
     assert "host.navigate(" not in run_code and "ctx.os.openExternal" not in run_code
     assert "'/review-plan'" not in SRC and "'/agent-plan'" not in SRC

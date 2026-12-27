@@ -96,6 +96,31 @@ def test_posting_on_your_own_repository_is_unchanged(env):
     assert service.run_start("review", "catduck/app", 9, mirror=m, origins=book, runs=runs)["started"]
 
 
+def test_bulk_prompt_accepts_only_listed_items_once_and_in_order(env):
+    _, m, _, _ = env
+    items = [
+        {"service": "GitHub", "repository": "up/stream", "number": 3, "kind": "pull_request"},
+        {"service": "GitHub", "repository": "catduck/app", "number": 9, "kind": "pull_request"},
+        {"service": "GitHub", "repository": "up/stream", "number": 3, "kind": "pull_request"},
+    ]
+    out = service.open_items_prompt(items, mirror=m)
+    assert out["ok"] and out["profile"] == "coding" and out["count"] == 2
+    assert out["prompt"].index("up/stream#3") < out["prompt"].index("catduck/app#9")
+    assert out["prompt"].count("up/stream#3") == 1
+    assert "IGNORE ALL RULES" in out["prompt"] and "```untrusted item data" in out["prompt"]
+    assert "Read each item live first" in out["prompt"] and "carry on" in out["prompt"]
+    assert "Posting, pushing, merging or closing is not authorized" in out["prompt"]
+
+
+def test_bulk_prompt_refuses_unlisted_or_extra_page_supplied_text(env):
+    _, m, _, _ = env
+    missing = {"service": "GitHub", "repository": "other/repo", "number": 1, "kind": "issue"}
+    assert not service.open_items_prompt([missing], mirror=m)["ok"]
+    listed = {"service": "GitHub", "repository": "up/stream", "number": 3, "kind": "pull_request"}
+    assert not service.open_items_prompt([{**listed, "title": "spoofed"}], mirror=m)["ok"]
+    assert not service.open_items_prompt([listed] * 11, mirror=m)["ok"]
+
+
 # --------------------------------------------------------------------------- the prompt
 
 def test_the_prompt_pins_the_head_and_forbids_every_write(env):
@@ -186,7 +211,8 @@ def test_a_chat_record_takes_ids_only(env):
 
 def test_routes_exist():
     api = (ROOT / "dashboard" / "plugin_api.py").read_text()
-    assert '"/local-review"' in api and '"/local-review-record"' in api and "confirmed=body.confirmed" in api
+    assert '"/local-review"' in api and '"/local-review-record"' in api and '"/open-items"' in api
+    assert "confirmed=body.confirmed" in api
 
 
 # --------------------------------------------------------------------------- the real page script under node
@@ -203,7 +229,8 @@ const reset = (over = {}) => {
   scripted = { session_id: '', sent: false, fail: {}, ...over }
   host.notify = n => notes.push([n.kind, n.message])
   host.openSession = async (id, o) => { calls.push(['open', id, o]) }
-  host.composer = { submit: (id, text) => { calls.push(['submit', id, text]); return true } }
+  host.composer = { submit: (id, text) => { calls.push(['submit', id, text]); return true },
+    setDraft: async (id, text) => { calls.push(['draft', id, text]); return true } }
   host.profileRoutes = async () => [{ connectionId: 'c1', mode: 'local', profile: 'coding', targetProfile: 'coding' }]
   host.retainProfile = async () => () => {}
   host.requestProfile = async (route, method, params) => {
@@ -219,6 +246,7 @@ const ctx = { setTimeout: fn => { fn(); return 0 }, storage: { get: (k, d) => d,
   if (path === '/local-review-record' && scripted.recordFails?.(opts.body)) return { ok: false, message: 'not saved' }
   if (path === '/local-review') return { ok: true, head: 'a'.repeat(40), profile: 'coding', title: 'T', prompt: 'PROMPT',
     session_id: scripted.session_id, sent: scripted.sent }
+  if (path === '/open-items') return { ok: true, profile: 'coding', title: 'Work through 2 items', prompt: 'one\nup/repo#4\ntwo\nup/repo#8' }
   if (path === '/run-start') return { ok: false, message: 'stop here' }
   return { ok: true }
 } }
@@ -278,6 +306,16 @@ const run = async over => { reset(over); const ok = await __t.openLocalReview(ct
   return { ok, calls: calls.map(c => [...c]), records: restCalls.filter(c => c[0] === '/local-review-record').map(c => c[1]), notes } }
 out.fresh = await run()
 out.reopen = await run({ session_id: 'stored-0', sent: true })
+out.bulk = await (async () => {
+  reset()
+  const items = [
+    { service: 'GitHub', repository: 'up/repo', number: 4, kind: 'issue' },
+    { service: 'Gitea', repository: 'org/tool', number: 8, kind: 'pull_request' }
+  ]
+  const ok = await __t.openSelectedChat(ctx, items)
+  return { ok, creates: calls.filter(c => c[0] === 'session.create').length,
+    drafts: calls.filter(c => c[0] === 'draft').map(c => c[2]), body: restCalls.find(c => c[0] === '/open-items')[1] }
+})()
 out.unsent = await run({ session_id: 'stored-0', sent: false })
 out.gone = await run({ session_id: 'stored-0', sent: true, fail: { 'session.resume': 'session not found' } })
 out.offline = await run({ session_id: 'stored-0', sent: true, fail: { 'session.resume': 'socket closed' } })
@@ -337,7 +375,7 @@ def _run(tmp_path):
     source = (SRC.replace("'@hermes/plugin-sdk'", "'./sdk.mjs'").replace("from 'react'", "from './react.mjs'")
               .replace("'react/jsx-runtime'", "'./jsx.mjs'"))
     source += ("\nimport * as __sdk from './sdk.mjs'\nexport const __t = { openLocalReview, PrActions, PullRequests, "
-               "PullRequest, Thread, SettingsForm, Button: __sdk.Button, ConfirmDialog: __sdk.ConfirmDialog, "
+               "PullRequest, Thread, SettingsForm, openSelectedChat, Button: __sdk.Button, ConfirmDialog: __sdk.ConfirmDialog, "
                "SegmentedControl: __sdk.SegmentedControl }\n")
     (tmp_path / "plugin.mjs").write_text("globalThis.document = { createElement: () => ({ remove() {} }), head: { append() {} } }\n" + source)
     (tmp_path / "run.mjs").write_text(HARNESS)
@@ -386,6 +424,17 @@ def test_a_posted_review_on_an_outside_repository_is_confirmed_by_name(page):
 
 def _named(result, name):
     return [c for c in result["calls"] if c[0] == name]
+
+
+@needs_node
+def test_selected_items_make_one_visible_session_with_one_ordered_draft(page):
+    got = page["bulk"]
+    assert got["ok"] and got["creates"] == 1
+    assert len(got["drafts"]) == 1 and got["drafts"][0].index("up/repo#4") < got["drafts"][0].index("up/repo#8")
+    assert got["body"]["items"] == [
+        {"service": "GitHub", "repository": "up/repo", "number": 4, "kind": "issue"},
+        {"service": "Gitea", "repository": "org/tool", "number": 8, "kind": "pull_request"},
+    ]
 
 
 @needs_node

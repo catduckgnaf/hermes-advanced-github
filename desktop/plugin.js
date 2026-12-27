@@ -57,7 +57,8 @@ const CSS = `
 .agh-main:hover .agh-row-title{text-decoration:underline}
 .agh-row-title{font-size:13px;font-weight:600;line-height:18px;margin:0;overflow-wrap:anywhere}
 .agh-meta{font-size:11px;color:var(--ui-text-tertiary);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.agh-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px}
+ .agh-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px}
+.agh-select{width:16px;height:16px;accent-color:var(--ui-accent);margin:0 6px 0 0}
 .agh-review-button{min-height:44px;padding-inline:14px;font-size:13px;font-weight:600}
 .agh-note{font-size:12px;line-height:18px;color:var(--ui-text-secondary);padding:8px 12px;border-radius:8px;background:var(--ui-bg-secondary)}
  .agh-foot{font-size:11px;color:var(--ui-text-quaternary)}
@@ -146,8 +147,25 @@ function VisibilityButton({ pr, change, busy }) {
     onClick: () => change([key], !pr.hidden), children: pr.hidden ? 'Unhide' : 'Hide' })
 }
 
-function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visibilityBusy }) {
+function selectable(t) {
+  let kind = t.type === 'Issue' ? 'issue' : t.type === 'PullRequest' || t.type === 'Pull' ? 'pull_request' : null
+  const giteaPath = String(t.api_url || '').match(/\/repos\/[^/]+\/[^/]+\/(pulls|issues)\/(\d+)$/)
+  if (t.source === 'Gitea' && giteaPath) kind = giteaPath[1] === 'pulls' ? 'pull_request' : 'issue'
+  if (!kind) return null
+  const number = Number(giteaPath?.[2] || t.pr?.number || String(t.comment_key || '').split('#').at(-1))
+  if (!Number.isSafeInteger(number) || number < 1) return null
+  return { service: t.source || 'GitHub', repository: t.repo, number, kind, notification: t.id }
+}
+const selectedKey = item => `${item.service}:${item.repository.toLowerCase()}#${item.number}:${item.kind}`
+function SelectItemBox({ item, selected, toggle }) {
+  if (!item) return null
+  return jsx('input', { type: 'checkbox', className: 'agh-select', checked: !!selected, 'aria-label': `Select ${item.service} ${item.repository}#${item.number}`,
+    onClick: e => e.stopPropagation(), onChange: e => toggle(item, e.target.checked) })
+}
+
+function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visibilityBusy, selected = {}, toggle = () => {} }) {
   const send = action => act({ thread: t.id, action })
+  const item = selectable(t)
   const go = () => {
     open(ctx, t.url)
     if (t.unread) send('read')
@@ -172,6 +190,7 @@ function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visi
         thread: t.id, preview: t.comment_preview?.[0] }) : null
     })(),
     jsxs('div', { className: 'agh-actions', children: [
+      jsx(SelectItemBox, { item, selected: Boolean(item && selected[selectedKey(item)]), toggle }),
       jsx(Button, { size: 'sm', variant: 'outline', onClick: go, children: 'Open' }),
       t.pr && VisibilityButton({ pr: t.pr, change: changeVisibility, busy: visibilityBusy }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
@@ -192,6 +211,46 @@ function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visi
 // this opens the chat, submits it once and remembers the chat for that head. Nothing here writes to GitHub.
 const COMPOSER_TRIES = 20
 const opening = new Set()
+let bulkOpening = false
+
+async function openSelectedChat(ctx, items) {
+  if (bulkOpening) return false
+  bulkOpening = true
+  try {
+    return await createSelectedChat(ctx, items)
+  } catch (err) {
+    host.notify({ kind: 'error', message: `Could not open the selected items: ${err?.message || 'no answer'}` })
+    return false
+  } finally { bulkOpening = false }
+}
+
+async function createSelectedChat(ctx, items) {
+  if (typeof host.openSession !== 'function' || !host.composer?.setDraft) {
+    host.notify({ kind: 'error', message: 'This version of Hermes cannot open a chat draft.' })
+    return false
+  }
+  if (!items.length || items.length > 10) {
+    host.notify({ kind: 'info', message: 'A chat can contain at most 10 selected items. No items were dropped.' })
+    return false
+  }
+  const res = await ctx.rest('/open-items', { method: 'POST', body: { items: items.map(({ service, repository, number, kind }) => ({ service, repository, number, kind })) } })
+  if (!res?.ok) { host.notify({ kind: 'error', message: res?.message || 'Could not prepare the selected items.' }); return false }
+  const route = await hereRoute(res.profile)
+  const release = await hold(route)
+  try {
+    const made = await ask(route, res.profile, 'session.create', { hidden: false, title: res.title })
+    const id = made?.stored_session_id || made?.session_id
+    if (!id) throw new Error('the gateway did not return a session')
+    await host.openSession(id, { profile: res.profile, awaitHydration: true, expectHistory: false })
+    let staged = false
+    for (let n = 0; n < COMPOSER_TRIES && !staged; n++) {
+      if (n) await wait(ctx, 150)
+      staged = await host.composer.setDraft(id, res.prompt)
+    }
+    if (!staged) throw new Error('the chat opened, but its composer did not accept the draft')
+    return true
+  } finally { release() }
+}
 
 // The profile on the connection this page's backend is on; the same profile name can exist on another machine.
 async function hereRoute(profile) {
@@ -727,8 +786,9 @@ function PrActions({ ctx, pr, review, runs }) {
   ] })
 }
 
-function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy }) {
+function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy, selected = {}, toggle = () => {} }) {
   const go = () => open(ctx, pr.url)
+  const item = { service: 'GitHub', repository: pr.repo, number: pr.number, kind: 'pull_request' }
   return jsxs('article', { className: 'agh-row', 'data-unread': true, 'data-hidden': !!pr.hidden, children: [
     jsxs('div', { className: 'agh-main', role: 'link', tabIndex: 0, title: pr.url, onClick: go,
       onKeyDown: e => { if (e.key === 'Enter') go() }, children: [
@@ -740,7 +800,10 @@ function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy }
             .filter(Boolean).join(' · ') })
         ] })
       ] }),
-    jsx('div', { className: 'agh-actions', children: VisibilityButton({ pr, change: changeVisibility, busy: visibilityBusy }) }),
+    jsx('div', { className: 'agh-actions', children: [
+      jsx(SelectItemBox, { item, selected: Boolean(selected[selectedKey(item)]), toggle }),
+      VisibilityButton({ pr, change: changeVisibility, busy: visibilityBusy })
+    ] }),
     jsx(CommentPanel, { ctx, repo: pr.repo, number: pr.number, preview: (() => {
       try { return JSON.parse(pr.comments || '[]')[0] || null } catch { return null }
     })() }),
@@ -794,7 +857,7 @@ async function readRepo(ctx, repo, threads) {
   return failed.length ? { ok: false, message: `${failed.length} of ${unread.length} were not marked read: ${failed[0]}` } : { ok: true }
 }
 
-function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, view }) {
+function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, view, selected = {}, toggle = () => {}, clearSelection = () => {} }) {
   const one = repo !== ALL_REPOS
   const [undoKeys, setUndoKeys] = useState([])
   const data = onlyRepo(everything, repo)
@@ -824,14 +887,47 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   const hiddenPrs = category === 'waiting' ? Object.values(data?.pull_requests || {}).flat()
     : (data?.threads || []).filter(t => category === 'all' || (t.categories || []).includes(category)).map(t => t.pr).filter(Boolean)
   const hiddenCount = new Set(hiddenPrs.filter(pr => pr.hidden).map(visibilityKey).filter(Boolean)).size
+  const candidates = category === 'waiting'
+    ? Object.values(data?.pull_requests || {}).flat().filter(pr => view === 'all' || !pr.hidden)
+      .map(pr => ({ service: 'GitHub', repository: pr.repo, number: pr.number, kind: 'pull_request' }))
+    : threads.map(selectable).filter(Boolean)
+  const seenSelections = new Set()
+  const selectedItems = candidates.filter(item => {
+    const key = selectedKey(item)
+    if (!selected[key] || seenSelections.has(key)) return false
+    seenSelections.add(key)
+    return true
+  })
+  const selectedThreads = (data?.threads || []).filter(t => {
+    const item = selectable(t)
+    return item && selected[selectedKey(item)]
+  })
+  const runBulk = async action => {
+    const rows = action === 'read' ? selectedThreads.filter(t => t.unread) : selectedThreads
+    for (const t of rows) {
+      try {
+        const res = await ctx.rest('/act', { method: 'POST', body: { thread: t.id, action } })
+        if (!res?.ok) host.notify({ kind: 'error', message: res?.message || `Could not mark ${t.repo}#${selectable(t).number} ${action}.` })
+      } catch (err) {
+        host.notifyError(err, `Could not mark ${t.repo}#${selectable(t).number} ${action}.`)
+      }
+    }
+    queryClient.invalidateQueries({ queryKey: KEY })
+  }
 
   const bar = jsxs('div', { className: 'agh-bar', children: [
-    jsx(SegmentedControl, { value: category, onChange: setCategory, options: cats }),
-    jsxs(Select, { value: repo, onValueChange: setRepo, children: [
+    jsx(SegmentedControl, { value: category, onChange: value => { clearSelection(); setCategory(value) }, options: cats }),
+    jsxs(Select, { value: repo, onValueChange: value => { clearSelection(); setRepo(value) }, children: [
       jsx(SelectTrigger, { 'aria-label': 'Repository', children: jsx(SelectValue, {}) }),
       jsx(SelectContent, { children: [{ key: ALL_REPOS, label: 'All repositories' }, ...repoOptions(everything, repo)]
         .map(r => jsx(SelectItem, { value: r.key, children: r.label }, r.key)) })
     ] }),
+    selectedItems.length > 0 && jsx('span', { className: 'agh-note', children: `${selectedItems.length} selected. A chat supports up to 10 items; select fewer before opening.` }),
+    selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'outline', onClick: () => openSelectedChat(ctx, selectedItems),
+      children: `Open ${selectedItems.length} in one chat (${data?.fallback_profile || 'coding'})` }),
+    selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: !selectedThreads.some(t => t.unread), onClick: () => runBulk('read'), children: 'Mark read' }),
+    selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: !selectedThreads.length, onClick: () => runBulk('done'), children: 'Mark done' }),
+    selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', onClick: clearSelection, children: 'Unselect' }),
     shownKeys.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: visibility.isPending, title: visibilityTitle,
       onClick: () => changeVisibility(shownKeys, true, { bulk: true }), children: 'Hide all shown' }),
     undoKeys.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: visibility.isPending,
@@ -843,14 +939,14 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
   ] })
   let body
   if (category === 'waiting') {
-    body = jsx(PullRequests, { ctx, data, repo, view, changeVisibility, visibilityBusy: visibility.isPending })
+    body = jsx(PullRequests, { ctx, data, repo, view, selected, toggle, changeVisibility, visibilityBusy: visibility.isPending })
   } else if (threads.length === 0) {
     body = jsx(EmptyState, { title: view === 'unread' ? 'Nothing unread' : 'Nothing here',
       description: one ? `Nothing from ${repoName(repo)} in this view.` : category === 'all' ? 'Your GitHub inbox is clear.' : 'Nothing in this category right now.' })
   } else {
     body = jsx('div', { className: 'agh-list', children: threads.map(t =>
       jsx(Thread, { ctx, t, multi, review: data?.review, runs: data?.runs, busy: act.isPending, act: b => act.mutate(b),
-        changeVisibility, visibilityBusy: visibility.isPending }, `${t.id}:${t.updated_at}`)) })
+        selected, toggle, changeVisibility, visibilityBusy: visibility.isPending }, `${t.id}:${t.updated_at}`)) })
   }
   return [jsx('div', { children: bar }, 'bar'), hiddenCount > 0 && jsx('div', { className: 'agh-foot', children:
     view === 'all' ? `${hiddenCount} hidden, shown dimmed. Hiding only changes this local mirror.`
@@ -859,7 +955,7 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
 }
 
 // PRs waiting: yours waiting on a maintainer's review, others' in your repositories, and reviews asked of you.
-function PullRequests({ ctx, data, repo, view, changeVisibility, visibilityBusy }) {
+function PullRequests({ ctx, data, repo, view, selected, toggle, changeVisibility, visibilityBusy }) {
   const prs = data?.pull_requests || {}
   const groups = [['Waiting on maintainer review', prs.maintainer], ['Your repos', prs.my_repos],
     ['Your review requested', prs.review]].map(([title, rows]) => [title, (rows || []).filter(pr => view === 'all' || !pr.hidden)])
@@ -870,7 +966,7 @@ function PullRequests({ ctx, data, repo, view, changeVisibility, visibilityBusy 
   }
   return jsx('div', { className: 'agh-list', children: groups.flatMap(([title, rows]) => [
     jsx('div', { className: 'agh-group', children: `${title} · ${rows.filter(pr => !pr.hidden).length}` }, `${title}-h`),
-    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review, runs: data?.runs, changeVisibility, visibilityBusy }, `${title}-${pr.key}:${pr.updated_at}`))
+    ...rows.map(pr => jsx(PullRequest, { ctx, pr, review: data?.review, runs: data?.runs, selected, toggle, changeVisibility, visibilityBusy }, `${title}-${pr.key}:${pr.updated_at}`))
   ]) })
 }
 
@@ -900,6 +996,14 @@ function GitHubPage({ ctx }) {
     return typeof saved === 'string' && /^(GitHub|Gitea):./.test(saved) ? saved : ALL_REPOS
   })
   const [screen, setScreen] = useState('main')
+  const [selected, setSelected] = useState({})
+  const clearSelection = () => setSelected({})
+  const toggle = (item, checked) => setSelected(current => {
+    const next = { ...current }, key = selectedKey(item)
+    if (checked) next[key] = item
+    else delete next[key]
+    return next
+  })
   const keep = (set, k) => v => { set(v); ctx.storage.set(k, v) }
   const query = useQuery({
     // Every category at once: the page picks the category and repository, and counts each category per repository.
@@ -930,7 +1034,7 @@ function GitHubPage({ ctx }) {
     (query.isFetching || refresh.isPending) && jsx(GlyphSpinner, { ariaLabel: 'Refreshing' }),
     jsx(Button, { size: 'sm', variant: 'ghost', disabled: refresh.isPending, onClick: () => refresh.mutate(), children: 'Refresh' }),
     jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => setScreen('settings'), children: 'Settings' }),
-    jsx(SegmentedControl, { value: view, onChange: keep(setView, 'view'),
+    jsx(SegmentedControl, { value: view, onChange: value => { clearSelection(); keep(setView, 'view')(value) },
       options: [{ id: 'unread', label: 'Unread' }, { id: 'all', label: 'All' }] })
   ] })
 
@@ -943,7 +1047,7 @@ function GitHubPage({ ctx }) {
     body = jsx(GlyphSpinner, { ariaLabel: 'Loading' })
   } else {
     body = jsx(Inbox, { ctx, data, category, setCategory: keep(setCategory, 'category'),
-      repo, setRepo: keep(setRepo, 'repo'), view })
+      repo, setRepo: keep(setRepo, 'repo'), view, selected, toggle, clearSelection })
   }
   const automation = data?.auto?.enabled && jsx(AutoStatus, { auto: data.auto })
   const note = data?.error && jsx('div', { className: 'agh-note', children: `Last poll failed: ${data.error}` })

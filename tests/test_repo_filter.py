@@ -51,6 +51,17 @@ calls.length = 0
 out.partial = await __t.readRepo(ctx, 'Gitea:sample/app', data.threads.filter(t => t.source === 'Gitea'))
 out.partialTried = calls.length
 
+const selected = {}
+for (const t of data.threads.slice(0, 2)) {
+  t.type = 'Issue'; t.number = Number(t.id); t.comment_key = `${t.repo}#${t.number}`
+  selected[`GitHub:${t.repo.toLowerCase()}#${t.number}:issue`] = true
+}
+answer = body => { if (body?.thread === '1') throw new Error('network failure'); return { ok: true } }
+calls.length = 0; globalThis.__errors = []; globalThis.__invalidations = 0
+const bulkTree = flat(__t.Inbox({ ctx, data, category: 'all', setCategory: () => {}, repo: 'all', setRepo: () => {}, view: 'unread', selected, toggle: () => {}, clearSelection: () => {} }))
+await bulkTree.find(n => n.type === __t.Button && n.props.children === 'Mark done').props.onClick()
+out.bulk = { calls: [...calls], errors: globalThis.__errors, invalidations: globalThis.__invalidations }
+
 const page = saved => {
   store.clear(); if (saved !== undefined) store.set('repo', saved)
   globalThis.__data = data; globalThis.__query = null
@@ -72,8 +83,8 @@ def page(tmp_path_factory):
         "useValue": "a => a?.get?.()",
         "useQuery": "o => { globalThis.__query = o; return { data: globalThis.__data } }",
         "useMutation": "o => ({ isPending: false, mutate: async v => o.onSuccess?.(await o.mutationFn(v)) })",
-        "host": "{ notify() {}, notifyError() {} }",
-        "queryClient": "{ invalidateQueries() {} }",
+        "host": "{ notify() {}, notifyError(err, message) { globalThis.__errors.push([err.message, message]) } }",
+        "queryClient": "{ invalidateQueries() { globalThis.__invalidations++ } }",
     }
     (tmp / "sdk.mjs").write_text("\n".join(
         f"export const {n} = " + special.get(n, repr(n) if n.endswith("_AREA") else f"function {n}() {{ return null }}") for n in names))
@@ -116,6 +127,16 @@ def test_the_choice_is_remembered_and_a_bad_one_is_ignored(page):
     assert page["saved"] == "Gitea:sample/app"
     assert page["restored"] == ["GitHub:sample/app", "all", "all", "all"]
     assert page["asks"] == ["/items?view=unread&category=all", ["advanced-github", "items", "unread"]]
+
+
+def test_bulk_actions_continue_after_a_thrown_request_and_invalidate(page):
+    assert page["bulk"] == {
+        "calls": [["/act", {"thread": "1", "action": "done"}], ["/act", {"thread": "2", "action": "done"}]],
+        "errors": [["network failure", "Could not mark sample/app#1 done."]],
+        "invalidations": 1,
+    }
+
+
 
 
 # These exercises render the real inbox and its row components, not an imitation
