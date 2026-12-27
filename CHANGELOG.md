@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- **Work on comments and Review start again for a profile that shares the window's connection.** Hermes Desktop adds the profile name to the capability check there, the gateway refuses it, and nothing was sent ("The gateway did not describe its capabilities"). On that one refusal the page now asks over the window's own connection, then confirms with a one-row session list that the gateway serves the profile. Retry and automatic sends use the same check.
+- When the check fails, the message now includes the gateway's own error.
+
 ## 0.3.3
 
 - **A busy account no longer loses its pull request list.** When GitHub cut a large answer short, the parts it left out were read as "no pull requests": the lists emptied, with no error. Pull requests are now read in pages, a request GitHub cannot answer is asked again smaller, and an incomplete answer keeps what was last read and shows the error.
