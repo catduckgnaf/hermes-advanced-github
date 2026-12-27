@@ -43,6 +43,14 @@ A repository is yours when it is under your signed-in GitHub login. Who opened t
 
 **That is an instruction to the agent, not a technical block.** The chat is an ordinary session with the profile's tools and credentials; Hermes has no supported way for a plugin to take GitHub write access away from one session. Pull request text is written by other people, so keep your normal command approvals on.
 
+### Open several items in one chat
+
+Select issue and pull request notifications in the inbox, or GitHub pull requests in **PRs waiting**, then use **Open N in one chat (profile)**. A pull request shown in more than one place is one selection. Rows such as releases and Actions runs have no checkbox. Gitea issue and pull request notifications also support selection when their mirror entry identifies an issue or pull request; Gitea has no separate **PRs waiting** list here.
+
+The button creates one visible chat and puts one backend-built prompt in its composer as an editable draft. It does not send the prompt. Items are processed in the order shown; the prompt treats titles as untrusted fenced data, asks the agent to read each item live, report it before moving on, and continue after a blocker. Selection sends only service, repository, number and kind to the backend, which refuses entries absent from the local mirror. Posting, pushing, merging and closing are not authorized by the prompt and remain subject to the profile's own rules.
+
+The selection bar can mark selected notifications read or done, or unselect them. These actions do not apply to selected pull requests that have no notification. Changing the category, repository or view clears selection. A chat supports at most **10 items**; when more are selected, none are silently dropped and the action refuses until the selection is reduced.
+
 One chat is remembered per pull request and commit (ids only, in `runs.db`, for 90 days); if it cannot be remembered, the prompt is not sent. A second click reopens it; a new commit offers a new review. Automation never starts a local review.
 
 Open pull requests (in the inbox and under PRs waiting) also carry Review, Work on comments and Merge. **Review and Work on comments run in the background** (see below): the page and chat you are in stay selected, no chat opens and the composer is never used. All are user invoked; nothing runs on its own.

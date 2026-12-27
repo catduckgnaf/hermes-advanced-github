@@ -159,6 +159,15 @@ class ChatRef(BaseModel):
     forget: bool = False
 
 
+class BulkItems(BaseModel):
+    items: list[dict] = Field(min_length=1, max_length=10)
+
+
+@router.post("/open-items")
+def open_items(body: BulkItems) -> dict:
+    return _service().open_items_prompt(body.items)
+
+
 # Review locally: /local-review plans a visible chat and /local-review-record remembers it. Neither writes to GitHub.
 
 @router.post("/local-review")
