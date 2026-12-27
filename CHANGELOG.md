@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- **A busy account no longer loses its pull request list.** When GitHub cut a large answer short, the parts it left out were read as "no pull requests": the lists emptied, with no error. Pull requests are now read in pages, a request GitHub cannot answer is asked again smaller, and an incomplete answer keeps what was last read and shows the error.
+- **Merge gate.** An approval only counts as the fresh approval when it is from an account with write access, and review threads GitHub does not report are "not verified" instead of "none".
+
 ## 0.3.2
 
 - **Review locally.** A new row action opens a visible chat in the review profile and reviews the pull request there: summary, blocking findings, then smaller ones, each with file and line, and you can ask follow-ups. The prompt is built by the backend, pins the head commit and tells the agent to write nothing to GitHub. The same commit reopens its chat; a new commit gets a new one.

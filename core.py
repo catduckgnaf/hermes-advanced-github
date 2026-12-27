@@ -36,6 +36,11 @@ FULL_EVERY = 600       # an unconditional refresh this often catches reads and D
 PR_EVERY = 120         # pull request state and CI refresh
 PAGE = 50
 PR_BATCH = 40          # pull requests per GraphQL query
+SEARCH_LIMIT = 50      # pull requests read per search (yours, review requested, your repositories)
+PR_PAGE = 25           # pull requests asked for at a time, per search and by number
+MIN_PAGE = 5           # the smallest page asked for when GitHub cannot answer a larger one
+UNSEEN_ERRORS = ("NOT_FOUND", "FORBIDDEN", "INSUFFICIENT_SCOPES")  # GraphQL errors about one unreadable thing
+LIMIT_ERRORS = ("RESOURCE_LIMITS_EXCEEDED", "MAX_NODE_LIMIT_EXCEEDED")
 GITEA_HIDDEN_PER_POLL = 10  # hidden Gitea pull requests checked per poll; the rest take their turn
 PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest preview
 PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
@@ -125,7 +130,7 @@ PR_FIELDS = f"""fragment P on PullRequest {{ number title url state isDraft revi
 
 MERGE_QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
   state isDraft title baseRefName headRefOid mergeable mergeStateStatus reviewDecision author { login }
-  latestOpinionatedReviews(first: 50) { nodes { state author { login } commit { oid } } }
+  latestOpinionatedReviews(first: 50, writersOnly: true) { nodes { state author { login } commit { oid } } }
   reviewThreads(first: 100) { totalCount nodes { isResolved } }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }"""
 # Open pull requests of one opted-in repository with what automation decides on: the head, every review's commit,
@@ -153,6 +158,10 @@ Fetch = Callable[[str, str, dict, Optional[bytes]], tuple[int, dict, bytes]]
 
 class GitHubError(Exception):
     pass
+
+
+class GitHubTooLarge(GitHubError):
+    """GitHub could not answer that much in one request (resource limit or time out)."""
 
 
 # --------------------------------------------------------------------------- places and settings
@@ -768,6 +777,8 @@ class Mirror:
             parsed = json.loads(raw) if raw else None
         except ValueError:
             parsed = None
+        if status in (502, 504) and path == "/graphql":  # how GitHub answers a query it could not finish in time
+            raise GitHubTooLarge(f"GitHub POST /graphql: {status}")
         if status >= 400:
             msg = (parsed or {}).get("message") if isinstance(parsed, dict) else ""
             raise GitHubError(f"GitHub {method} {path.split('?')[0]}: {status} {msg or ''}".strip())
@@ -775,10 +786,17 @@ class Mirror:
 
     def _graphql(self, query: str, variables: dict) -> dict:
         _, _, out = self._call("POST", "/graphql", body={"query": query, "variables": variables})
-        if not isinstance(out, dict) or (out.get("errors") and not out.get("data")):
-            msg = "; ".join(str(e.get("message")) for e in (out or {}).get("errors") or [])[:300]
-            raise GitHubError(f"GitHub GraphQL: {msg or 'no data'}")
-        return out.get("data") or {}
+        out = out if isinstance(out, dict) else {}
+        errors = [e if isinstance(e, dict) else {} for e in out.get("errors") or []]
+        # An error about something this token cannot see leaves the rest of the answer whole. Any other error means
+        # the answer is incomplete, and using it would empty the mirror or pass a check on a missing value.
+        broken = [e for e in errors if e.get("type") not in UNSEEN_ERRORS]
+        data = out.get("data")
+        if broken or not isinstance(data, dict):
+            msg = "; ".join(dict.fromkeys(str(e.get("message")) for e in broken or errors))[:300]
+            large = any(e.get("type") in LIMIT_ERRORS or "timeout" in str(e.get("message")).lower() for e in broken)
+            raise (GitHubTooLarge if large else GitHubError)(f"GitHub GraphQL: {msg or 'no data'}")
+        return data
 
     # ------------------------------------------------------------------ polling
 
@@ -1020,33 +1038,61 @@ class Mirror:
                 completed[key] = row
             return row
 
-        chunks = [wanted[i:i + PR_BATCH] for i in range(0, len(wanted), PR_BATCH)] or [[]]
-        for n, chunk in enumerate(chunks):
+        # Both the searches and the looked up pull requests are read ``size`` at a time. GitHub cuts a large answer
+        # short (a resource limit) or gives up on it (502), so a request that fails that way is asked again smaller.
+        size = PR_PAGE
+        open_searches = {label: (None, 0) for label in searches}  # label: (cursor, pull requests read)
+        todo = list(wanted)
+        first = True
+        while first or open_searches or todo:
+            first = False
             decl, parts, variables = [], [], {}
-            if n == 0:
-                for label, q in searches.items():
-                    decl.append(f"$q_{label}: String!")
-                    parts.append(f"{label}: search(query: $q_{label}, type: ISSUE, first: 50) {{ nodes {{ ...P }} }}")
-                    variables[f"q_{label}"] = q
+            for label, (cursor, read) in open_searches.items():
+                after = ""
+                decl.append(f"$q_{label}: String!")
+                variables[f"q_{label}"] = searches[label]
+                if cursor:
+                    decl.append(f"$c_{label}: String!")
+                    variables[f"c_{label}"] = cursor
+                    after = f", after: $c_{label}"
+                parts.append(f"{label}: search(query: $q_{label}, type: ISSUE, first: {min(size, SEARCH_LIMIT - read)}{after}) "
+                             "{ pageInfo { hasNextPage endCursor } nodes { ...P } }")
+            chunk = todo[:size]
             for i, (owner, name, number) in enumerate(chunk):
                 decl.append(f"$o{i}: String!, $n{i}: String!, $p{i}: Int!")
                 parts.append(f"t{i}: repository(owner: $o{i}, name: $n{i}) {{ pullRequest(number: $p{i}) {{ ...P }} }}")
                 variables.update({f"o{i}": owner, f"n{i}": name, f"p{i}": number})
-            query = f"query{'(' + ', '.join(decl) + ')' if decl else ''} {{ {' '.join(parts)} }}\n{PR_FIELDS}"
-            data = self._graphql(query, variables)
+            if not parts:
+                break
+            query = f"query({', '.join(decl)}) {{ {' '.join(parts)} }}\n{PR_FIELDS}"
+            try:
+                data = self._graphql(query, variables)
+            except GitHubTooLarge:
+                if size <= MIN_PAGE:
+                    raise  # nothing is replaced: the mirror keeps what it last read whole
+                size, first = max(MIN_PAGE, size // 2), True
+                continue
+            todo = todo[len(chunk):]
             for i in range(len(chunk)):
                 row = prepare_pr(((data.get(f"t{i}") or {}).get("pullRequest")))
                 if row:
-                    groups = hidden_groups.get(row["key"], {})
-                    row.update(groups)
-                    if chunk[i] in inbox_wanted:
-                        row["in_inbox"] = 1
-                    found[row["key"]] = {**found.get(row["key"], {}), **row}
+                    extra = {"in_inbox": 1} if chunk[i] in inbox_wanted else {}
+                    found[row["key"]] = {**hidden_groups.get(row["key"], {}), **found.get(row["key"], {}), **row, **extra}
             for label, flag in (("mine", "mine"), ("review", "review_requested"), ("owned", "in_my_repos")):
-                for node in ((data.get(label) or {}).get("nodes") or []):
+                if label not in open_searches:
+                    continue
+                answer = data.get(label) or {}
+                nodes = answer.get("nodes") or []
+                for node in nodes:
                     row = prepare_pr(node)
                     if row:
                         found[row["key"]] = {**found.get(row["key"], {}), **row, flag: 1}
+                page = answer.get("pageInfo") or {}
+                read = open_searches[label][1] + len(nodes)
+                if page.get("hasNextPage") and page.get("endCursor") and nodes and read < SEARCH_LIMIT:
+                    open_searches[label] = (page["endCursor"], read)
+                else:
+                    del open_searches[label]
         rows = [{"mine": 0, "review_requested": 0, "in_inbox": 0, "in_my_repos": 0, **r} for r in found.values()]
         self._replace("pr", rows, poll_number=poll_number)
         self.set_meta(prs_at=now)
@@ -1262,7 +1308,8 @@ class Mirror:
         commit = ((((pr.get("commits") or {}).get("nodes")) or [{}])[-1] or {}).get("commit") or {}
         rollup = (commit.get("statusCheckRollup") or {}).get("state") or ""
         threads = pr.get("reviewThreads") or {}
-        total = int(threads.get("totalCount") or 0)
+        counted = isinstance(threads.get("totalCount"), int)  # not answered is not "none"
+        total = threads["totalCount"] if counted else 0
         unresolved = sum(1 for t in (threads.get("nodes") or []) if not (t or {}).get("isResolved"))
         decision, state = str(pr.get("reviewDecision") or ""), str(pr.get("mergeStateStatus") or "")
         author = str(((pr.get("author") or {}).get("login")) or "").lower()
@@ -1279,7 +1326,8 @@ class Mirror:
                    "": "No approving review is recorded."}.get(decision, f"Review decision {decision}.")),
             _gate("fresh", "Approved on this exact head by someone other than the author", fresh,
                   "No approval from another account is recorded on this head (an older head's approval does not count)."),
-            _gate("threads", "No unresolved review findings", total <= 100 and unresolved == 0,
+            _gate("threads", "No unresolved review findings", counted and total <= 100 and unresolved == 0,
+                  "GitHub did not say; not verified." if not counted else
                   f"{unresolved} unresolved thread(s)." if total <= 100 else "More than 100 threads; not verified."),
             _gate("protection", "Branch protection satisfied", state == "CLEAN" and pr.get("mergeable") == "MERGEABLE",
                   f"GitHub reports {state.lower() or 'unknown'} / {str(pr.get('mergeable') or 'unknown').lower()}."),
