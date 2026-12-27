@@ -163,7 +163,7 @@ function SelectItemBox({ item, selected, toggle }) {
     onClick: e => e.stopPropagation(), onChange: e => toggle(item, e.target.checked) })
 }
 
-function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visibilityBusy, selected, toggle }) {
+function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visibilityBusy, selected = {}, toggle = () => {} }) {
   const send = action => act({ thread: t.id, action })
   const item = selectable(t)
   const go = () => {
@@ -786,7 +786,7 @@ function PrActions({ ctx, pr, review, runs }) {
   ] })
 }
 
-function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy, selected, toggle }) {
+function PullRequest({ ctx, pr, review, runs, changeVisibility, visibilityBusy, selected = {}, toggle = () => {} }) {
   const go = () => open(ctx, pr.url)
   const item = { service: 'GitHub', repository: pr.repo, number: pr.number, kind: 'pull_request' }
   return jsxs('article', { className: 'agh-row', 'data-unread': true, 'data-hidden': !!pr.hidden, children: [
@@ -857,7 +857,7 @@ async function readRepo(ctx, repo, threads) {
   return failed.length ? { ok: false, message: `${failed.length} of ${unread.length} were not marked read: ${failed[0]}` } : { ok: true }
 }
 
-function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, view, selected, toggle, clearSelection }) {
+function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, view, selected = {}, toggle = () => {}, clearSelection = () => {} }) {
   const one = repo !== ALL_REPOS
   const [undoKeys, setUndoKeys] = useState([])
   const data = onlyRepo(everything, repo)
@@ -920,7 +920,7 @@ function Inbox({ ctx, data: everything, category, setCategory, repo, setRepo, vi
     ] }),
     selectedItems.length > 0 && jsx('span', { className: 'agh-note', children: `${selectedItems.length} selected. A chat supports up to 10 items; select fewer before opening.` }),
     selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'outline', onClick: () => openSelectedChat(ctx, selectedItems),
-      children: `Open ${selectedItems.length} in one chat (${data?.review?.fallback_profile || 'coding'})` }),
+      children: `Open ${selectedItems.length} in one chat (${data?.fallback_profile || 'coding'})` }),
     selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: !selectedThreads.some(t => t.unread), onClick: () => runBulk('read'), children: 'Mark read' }),
     selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', disabled: !selectedThreads.length, onClick: () => runBulk('done'), children: 'Mark done' }),
     selectedItems.length > 0 && jsx(Button, { size: 'sm', variant: 'ghost', onClick: clearSelection, children: 'Unselect' }),

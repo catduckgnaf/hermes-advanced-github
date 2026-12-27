@@ -52,8 +52,8 @@ def items(view: str = "unread", category: str = "all", mirror: Optional[core.Mir
         category = category if category in core.CATEGORIES else "all"
         return {**m.counts(), **m.status(), "view": view, "category": category,
                 "categories": [{"id": k, "label": v} for k, v in core.CATEGORIES.items()],
-                "review": {**_accounts(m), "modes": core.review_modes(m.conf),
-                           "fallback_profile": core.profile_setting(m.conf, "fallback_profile")}, "auto": auto.status(m),
+                "fallback_profile": core.profile_setting(m.conf, "fallback_profile"),
+                "review": {**_accounts(m), "modes": core.review_modes(m.conf)}, "auto": auto.status(m),
                 "runs": _runs(runs).latest(),
                 "threads": m.threads("all" if view == "all" else "unread", category),
                 "pull_requests": m.pull_requests()}
