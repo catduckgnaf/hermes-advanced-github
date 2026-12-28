@@ -378,6 +378,13 @@ class Origins:
         db.execute("CREATE TABLE IF NOT EXISTS origin(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
                    "conversation_id TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL, created_at REAL NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY, at REAL NOT NULL)")
+        # Additive migration: preserve every existing session origin while attaching Kanban data.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(origin)")}
+        for name, declaration in (("card_id", "TEXT NOT NULL DEFAULT ''"), ("board", "TEXT NOT NULL DEFAULT ''")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE origin ADD COLUMN {name} {declaration}")
+        db.execute("CREATE TABLE IF NOT EXISTS card_event (key TEXT PRIMARY KEY, snapshot TEXT NOT NULL, "
+                   "reported TEXT NOT NULL DEFAULT '[]')")
         return db
 
     def record(self, repo: Any, number: Any, session_id: Any, conversation_id: Any, profile: Any,
@@ -393,7 +400,7 @@ class Origins:
             return False
         try:
             with closing(self._open()) as db:
-                done = db.execute("INSERT OR IGNORE INTO origin VALUES(?, ?, ?, ?, ?)",
+                done = db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at) VALUES(?, ?, ?, ?, ?)",
                                   (f"{repo}#{number}", session_id, conversation_id, profile,
                                    time.time() if now is None else now)).rowcount == 1
                 db.execute("DELETE FROM origin WHERE key NOT IN (SELECT key FROM origin ORDER BY created_at DESC LIMIT ?)",
@@ -403,16 +410,51 @@ class Origins:
             return False
 
     def lookup(self, repo: str, number: int) -> Optional[dict]:
-        """The recorded origin of ``repo#number`` (``session_id``, ``conversation_id``, ``profile``) or ``None``."""
+        """The recorded origin and optional Kanban card for ``repo#number``."""
         try:
             with closing(self._open()) as db:
-                row = db.execute("SELECT session_id, conversation_id, profile FROM origin WHERE key=?",
+                row = db.execute("SELECT session_id, conversation_id, profile, card_id, board FROM origin WHERE key=?",
                                  (f"{repo}#{int(number)}",)).fetchone()
         except (sqlite3.Error, OSError, TypeError, ValueError):
             return None
-        if not row or not SESSION_RE.match(row[0] or "") or not PROFILE_RE.match(row[2] or ""):
+        if not row or (row[0] and not SESSION_RE.match(row[0])) or not PROFILE_RE.match(row[2] or ""):
             return None
-        return {"session_id": row[0], "conversation_id": row[1] or "", "profile": row[2]}
+        return {"session_id": row[0], "conversation_id": row[1] or "", "profile": row[2],
+                "card_id": row[3] or "", "board": row[4] or ""}
+
+    def link(self, repo: Any, number: Any, card_id: Any, board: Any = "") -> bool:
+        """Attach or relink a valid PR to a Kanban card, preserving an existing session origin."""
+        try:
+            repo, number, card_id, board = str(repo or ""), int(number), str(card_id or ""), str(board or "")
+            if not REPO_RE.fullmatch(repo) or number < 1 or not re.fullmatch(r"t_[a-zA-Z0-9_-]{4,80}", card_id):
+                return False
+            with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at,card_id,board) "
+                           "VALUES(?, '', '', 'coding', ?, ?, ?)", (f"{repo}#{number}", time.time(), card_id, board))
+                changed = db.execute("UPDATE origin SET card_id=?, board=? WHERE key=?",
+                                     (card_id, board, f"{repo}#{number}")).rowcount == 1
+                db.execute("COMMIT")
+                return changed
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            return False
+
+    def event_snapshot(self, key: str) -> Optional[dict]:
+        try:
+            with closing(self._open()) as db:
+                row = db.execute("SELECT snapshot FROM card_event WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return None
+
+    def save_event_snapshot(self, key: str, snapshot: dict) -> bool:
+        try:
+            with closing(self._open()) as db:
+                db.execute("INSERT OR REPLACE INTO card_event(key,snapshot,reported) VALUES(?,?,COALESCE((SELECT reported FROM card_event WHERE key=?),'[]'))",
+                           (key, json.dumps(snapshot, sort_keys=True), key))
+            return True
+        except (sqlite3.Error, OSError, TypeError):
+            return False
 
     def claim(self, key: str, now: Optional[float] = None, window: int = DISPATCH_WINDOW) -> bool:
         """``False`` when the same request was made less than ``window`` seconds ago (a double click). A damaged

@@ -3,6 +3,7 @@ renders a page: GitHub errors become ``{"ok": False, "message": ...}`` or the ``
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from typing import Any, Optional
@@ -580,10 +581,18 @@ def record_origin(tool_name: Any = None, args: Any = None, result: Any = None, s
         if not made:
             return False
         return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id,
-                                                  profile or core.profile_name())
+                                                  profile or core.profile_name()) and _link_worker_card(origins or core.Origins(), made)
     except Exception as exc:
         log.debug("advanced-github origin not recorded: %s", exc)
         return False
+
+
+def _link_worker_card(origins: core.Origins, made: tuple) -> bool:
+    card_id = os.environ.get("HERMES_KANBAN_TASK", "")
+    board = os.environ.get("HERMES_KANBAN_BOARD", "default")
+    if card_id:
+        return origins.link(made[0], made[1], card_id, board)
+    return True
 
 
 def settings_view() -> dict:

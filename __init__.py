@@ -7,6 +7,7 @@ unsubscribe a thread, which goes straight back to GitHub. One CLI command; two h
 """
 from __future__ import annotations
 
+import re
 import sys
 import threading
 import time
@@ -48,6 +49,10 @@ def _cli_setup(parser: Any) -> None:
     ls = sub.add_parser("list", help="List notifications from the local mirror")
     ls.add_argument("--all", action="store_true", help="Include read ones")
     sub.add_parser("status", help="Last poll, last error, unread count")
+    link = sub.add_parser("link", help="Link a pull request to a Kanban card")
+    link.add_argument("pull_request", help="owner/repo#N")
+    link.add_argument("card_id", help="Kanban card id, such as t_abc12345")
+    link.add_argument("--board", default="default", help="Kanban board slug (default: default)")
 
 
 def _cli(args: Any) -> None:
@@ -55,6 +60,11 @@ def _cli(args: Any) -> None:
         out = service.refresh(force=True)
         print(out.get("result") or out.get("message"))
         sys.exit(0 if out.get("ok") else 1)
+    if args.gh_cmd == "link":
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,8})", args.pull_request)
+        ok = bool(match and core.Origins().link(match[1], int(match[2]), args.card_id, args.board))
+        print("Linked." if ok else "Invalid pull request or card id.")
+        sys.exit(0 if ok else 1)
     with core.Mirror() as m:
         if args.gh_cmd == "status":
             st, n = m.status(), m.counts()
