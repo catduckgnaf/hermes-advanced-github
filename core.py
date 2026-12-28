@@ -462,6 +462,16 @@ class Origins:
             with closing(self._open()) as db:
                 db.execute("BEGIN IMMEDIATE")
                 key = f"{repo}#{number}"
+                old = db.execute("SELECT board, card_id, card_profile FROM origin WHERE key=?", (key,)).fetchone()
+                if old and old != (board, card_id, profile):
+                    frozen = db.execute("SELECT events FROM card_batch WHERE board=? AND card_id=? AND profile=?", old).fetchone()
+                    if frozen:
+                        events = json.loads(frozen[0])
+                        if not isinstance(events, list) or any(not isinstance(event, dict) or event.get("pr") == key for event in events):
+                            # The old card may already have received this batch. Do not
+                            # move or discard it until delivery has acknowledged it.
+                            db.execute("ROLLBACK")
+                            return False
                 db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at,card_id,board,card_profile) "
                            "VALUES(?, '', '', ?, ?, ?, ?, ?)", (key, profile, time.time(), card_id, board, profile))
                 changed = db.execute("UPDATE origin SET card_id=?, board=?, card_profile=? WHERE key=?",

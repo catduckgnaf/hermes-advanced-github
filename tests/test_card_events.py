@@ -144,6 +144,21 @@ def test_batch_freeze_is_durable_and_keeps_later_events(tmp_path):
     assert reopened.freeze_card_batch("default", "t_12345678", "work") is None
 
 
+def test_relink_does_not_orphan_unacknowledged_batch(tmp_path):
+    book = core.Origins(tmp_path / "origins.db")
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    before = card_events.snapshot(pr(), [], [], [])
+    after = card_events.snapshot(pr(), [activity(1, state="APPROVED")], [], [])
+    assert book.capture_card_events("a/b#1", before, "self", [], "coding")
+    assert book.capture_card_events("a/b#1", after, "self", [], "coding")
+    batch = book.freeze_card_batch("default", "t_12345678", "coding")
+    assert batch
+    assert not book.link("a/b", 1, "t_87654321", "default", "coding")
+    assert book.linked_cards("coding") == [("a/b#1", "t_12345678", "default")]
+    assert book.acknowledge_card_batch("default", "t_12345678", "coding", batch["id"])
+    assert book.link("a/b", 1, "t_87654321", "default", "coding")
+
+
 def test_wait_overlap_matches_only_the_covered_event():
     event = {"pr": "a/b#1", "head": "a" * 40, "kind": "ci", "observed_at": 100.0}
     wait = {"task_id": "t_12345678", "board": "default", "repo": "a/b",
