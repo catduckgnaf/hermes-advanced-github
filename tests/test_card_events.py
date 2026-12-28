@@ -114,3 +114,17 @@ def test_batch_freeze_is_durable_and_keeps_later_events(tmp_path):
     assert [e["kind"] for e in following["events"]] == ["conversation comment"]
     assert reopened.freeze_card_batch("default", "t_12345678", "work") is None
 
+
+def test_batch_comment_is_body_free_and_has_no_url():
+    batch = {"id": "a" * 32, "events": [
+        {"pr": "a/b#1", "head": "b" * 40, "kind": "review", "login": "reviewer",
+         "state": "approved", "body": "https://github.com/a/b/pull/1 untrusted"},
+        {"pr": "a/b#2", "head": "c" * 40, "kind": "ci", "state": "failure"},
+    ]}
+    text = card_events.batch_comment(batch)
+    assert "a/b#1 bbbbbbb: review by reviewer (approved)" in text
+    assert "a/b#2 ccccccc: CI failure" in text
+    assert "https://" not in text and "untrusted" not in text
+    assert text.endswith("Read the pull request live before acting.")
+
+

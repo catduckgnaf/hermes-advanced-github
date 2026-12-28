@@ -104,3 +104,34 @@ def changes(previous: dict | None, current: dict, login: str, review_accounts: l
             continue
         events.append({**item, "head": head, "id": identity})
     return events
+
+
+def batch_comment(batch: dict) -> str:
+    """Render only validated facts, with a stable marker for crash recovery."""
+    import re
+    batch_id = batch.get("id", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", batch_id):
+        raise ValueError("invalid batch id")
+    lines = [f"Advanced GitHub activity [{batch_id}]"]
+    for event in batch["events"]:
+        key, head, kind = event.get("pr", ""), event.get("head", ""), event.get("kind", "")
+        repo, separator, number = key.rpartition("#")
+        if not separator or not core.REPO_RE.fullmatch(repo) or not number.isdigit() or not core.HEAD_RE.fullmatch(head):
+            raise ValueError("invalid PR activity")
+        if kind == "ci" and event.get("state") in ("success", "failure"):
+            description = "CI " + event["state"]
+        elif kind in ("closed", "merged"):
+            description = kind
+        elif kind in ("review", "conversation comment", "inline comment") and core.LOGIN_RE.fullmatch(event.get("login", "")):
+            description = kind + " by " + event["login"]
+            if kind == "review":
+                state = event.get("state", "")
+                if state not in ("approved", "changes_requested", "commented", "dismissed"):
+                    raise ValueError("invalid review state")
+                description += " (" + state + ")"
+        else:
+            raise ValueError("invalid event")
+        lines.append(f"- {key} {head[:7]}: {description}")
+    lines.append("Read the pull request live before acting.")
+    return "\n".join(lines)
+
