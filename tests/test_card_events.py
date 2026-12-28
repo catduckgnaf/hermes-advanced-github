@@ -91,3 +91,26 @@ def test_origin_migration_preserves_rows_and_relink_keeps_origin(tmp_path):
         assert db.execute("SELECT card_id, board, card_profile FROM origin").fetchone() == ("t_12345678", "default", "coding")
     assert book.link("a/b", 2, "t_87654321", "default", "work")
     assert book.lookup("a/b", 2) is None
+
+
+def test_batch_freeze_is_durable_and_keeps_later_events(tmp_path):
+    path = tmp_path / "origins.db"
+    book = core.Origins(path)
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    baseline = card_events.snapshot(pr(), [], [], [])
+    first = card_events.snapshot(pr(), [activity(1, state="APPROVED")], [], [])
+    second = card_events.snapshot(pr(), [activity(1, state="APPROVED")], [activity(2)], [])
+    assert book.capture_card_events("a/b#1", baseline, "self", [], "coding")
+    assert book.capture_card_events("a/b#1", first, "self", [], "coding")
+    batch = book.freeze_card_batch("default", "t_12345678", "coding")
+    assert batch and len(batch["events"]) == 1
+    assert book.capture_card_events("a/b#1", second, "self", [], "coding")
+    reopened = core.Origins(path)
+    assert reopened.freeze_card_batch("default", "t_12345678", "coding") == batch
+    assert not reopened.acknowledge_card_batch("default", "t_12345678", "coding", "wrong")
+    assert reopened.acknowledge_card_batch("default", "t_12345678", "coding", batch["id"])
+    following = reopened.freeze_card_batch("default", "t_12345678", "coding")
+    assert following and following["id"] != batch["id"]
+    assert [e["kind"] for e in following["events"]] == ["conversation comment"]
+    assert reopened.freeze_card_batch("default", "t_12345678", "work") is None
+

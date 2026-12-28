@@ -405,6 +405,8 @@ class Origins:
                     db.execute(f"ALTER TABLE origin ADD COLUMN {name} {declaration}")
             db.execute("CREATE TABLE IF NOT EXISTS card_event (key TEXT PRIMARY KEY, snapshot TEXT NOT NULL, "
                        "reported TEXT NOT NULL DEFAULT '[]')")
+            db.execute("CREATE TABLE IF NOT EXISTS card_batch (board TEXT NOT NULL, card_id TEXT NOT NULL, "
+                       "profile TEXT NOT NULL, batch_id TEXT NOT NULL, events TEXT NOT NULL, PRIMARY KEY(board, card_id, profile))")
             db.execute("COMMIT")
         except BaseException:
             db.execute("ROLLBACK")
@@ -518,6 +520,51 @@ class Origins:
                 db.execute("COMMIT")
                 return True
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+            return False
+
+    def freeze_card_batch(self, board: str, card_id: str, profile: str) -> Optional[dict]:
+        """Freeze one card's pending events before delivery, reusing an unfinished batch.
+
+        Freezing and removing the pending events are one transaction. A retry must
+        deliver the frozen batch before it consumes events captured later.
+        """
+        try:
+            with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("SELECT batch_id, events FROM card_batch WHERE board=? AND card_id=? AND profile=?",
+                                      (board, card_id, profile)).fetchone()
+                if existing:
+                    db.execute("COMMIT")
+                    return {"id": existing[0], "events": json.loads(existing[1])}
+                rows = db.execute("SELECT o.key, e.reported FROM origin o JOIN card_event e ON o.key=e.key "
+                                  "WHERE o.board=? AND o.card_id=? AND o.card_profile=? ORDER BY o.key",
+                                  (board, card_id, profile)).fetchall()
+                batch = []
+                for key, raw in rows:
+                    events = json.loads(raw)
+                    if not isinstance(events, list):
+                        raise ValueError("invalid event queue")
+                    batch.extend({"pr": key, **event} for event in events)
+                result = None
+                if batch:
+                    import uuid
+                    batch_id = uuid.uuid4().hex
+                    db.execute("INSERT INTO card_batch VALUES(?,?,?,?,?)",
+                               (board, card_id, profile, batch_id, json.dumps(batch, sort_keys=True)))
+                    for key, _raw in rows:
+                        db.execute("UPDATE card_event SET reported='[]' WHERE key=?", (key,))
+                    result = {"id": batch_id, "events": batch}
+                db.execute("COMMIT")
+                return result
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return None
+
+    def acknowledge_card_batch(self, board: str, card_id: str, profile: str, batch_id: str) -> bool:
+        try:
+            with closing(self._open()) as db:
+                return db.execute("DELETE FROM card_batch WHERE board=? AND card_id=? AND profile=? AND batch_id=?",
+                                  (board, card_id, profile, batch_id)).rowcount == 1
+        except (sqlite3.Error, OSError):
             return False
 
     def claim(self, key: str, now: Optional[float] = None, window: int = DISPATCH_WINDOW) -> bool:
