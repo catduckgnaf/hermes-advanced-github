@@ -135,3 +135,30 @@ def batch_comment(batch: dict) -> str:
     lines.append("Read the pull request live before acting.")
     return "\n".join(lines)
 
+
+def deliver_batch(origins: Any, kb: Any, conn: Any, board: str, card_id: str, profile: str) -> bool:
+    """Deliver one frozen batch, recovering a post interrupted before acknowledgement.
+
+    The caller serializes delivery with the capture lock and handles scheduled wait
+    suppression before calling this function. This function never changes task status.
+    """
+    try:
+        task = kb.get_task(conn, card_id)
+        if task is None or task.status in ("done", "archived"):
+            return False
+        batch = origins.freeze_card_batch(board, card_id, profile)
+        if not batch:
+            return False
+        text = batch_comment(batch)
+        marker = text.split("\n", 1)[0]
+        seen = any(comment.author == "advanced-github" and
+                   (comment.body or "").split("\n", 1)[0] == marker
+                   for comment in kb.list_comments(conn, card_id))
+        if not seen:
+            result = kb.add_comment(conn, card_id, "advanced-github", text)
+            if result is False:
+                return False
+        return origins.acknowledge_card_batch(board, card_id, profile, batch["id"])
+    except Exception:
+        return False
+
