@@ -3,16 +3,17 @@
 GitHub has no webhook for notifications, so the gateway polls the Notifications API (conditional requests,
 no faster than GitHub's ``X-Poll-Interval``) into a local mirror. The page (``desktop/plugin.js``, route
 ``/advanced-github``) reads it through ``dashboard/plugin_api.py`` and can open, mark read, mark done or
-unsubscribe a thread, which goes straight back to GitHub. One CLI command; one hook (the poll).
+unsubscribe a thread, which goes straight back to GitHub. One CLI command; two hooks (the poll, and which session opened a pull request).
 """
 from __future__ import annotations
 
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
-from . import core, service
+from . import auto, core, service
 
 _last: dict[str, float] = {}  # per mirror path
 _lock = threading.Lock()
@@ -36,7 +37,9 @@ def _on_tick(dry_run: bool = False, **_: Any) -> None:
         mirror = core.Mirror(path=where, conf=conf)
     except Exception:
         return
-    threading.Thread(target=service.tick, kwargs={"mirror": mirror}, name="advanced-github", daemon=True).start()
+    kept = Path(where) / "origins.db"  # as core.origins_path(), from the values resolved above
+    threading.Thread(target=service.tick, name="advanced-github", daemon=True, kwargs={
+        "mirror": mirror, "ledger": auto.Ledger(kept), "origins": core.Origins(kept)}).start()
 
 
 def _cli_setup(parser: Any) -> None:

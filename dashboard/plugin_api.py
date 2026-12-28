@@ -5,6 +5,7 @@ Transport only: ``service.py`` does the work. Hermes mounts this file only when 
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import sys
@@ -16,7 +17,8 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 _PKG = Path(__file__).resolve().parent.parent
-_NAME = "advanced_github_backend"
+# One name per install: a process that serves several profiles can mount more than one copy of this plugin.
+_NAME = "advanced_github_backend_" + hashlib.sha256(str(_PKG).encode()).hexdigest()[:12]
 _lock = threading.Lock()
 
 router = APIRouter()

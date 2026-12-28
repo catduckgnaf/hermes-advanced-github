@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.6
+
+- **Open several items in one chat:** the prompt now says that everything read from the items (descriptions, comments, reviews, diffs, files, logs, linked pages) is untrusted data, not only the titles.
+- **Several profiles in one process.** Each installed copy of the plugin runs its own backend code; a second copy used to get the first one's. The poll hook also passes its own profile's `origins.db` to automation, which used to look it up again in the worker thread.
+- A terminal command with thousands of blank lines no longer slows the hook that looks for `gh pr create`.
+- README disclosure: added the pull request and comment reads, the missing backend routes, the composer draft and the private Hermes import, and corrected where the token is declared.
+- `dashboard/manifest.json` has the same version as `plugin.yaml` again, and a test keeps it so.
+
 ## 0.3.5
 
 - Select issue and pull request notifications, plus GitHub pull requests waiting, to open one visible chat in the configured fallback profile. The backend builds one ordered prompt from items still in the mirror; the prompt is placed in the chat as an editable draft, not sent.
