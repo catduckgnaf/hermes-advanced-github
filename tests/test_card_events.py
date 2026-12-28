@@ -115,6 +115,24 @@ def test_batch_freeze_is_durable_and_keeps_later_events(tmp_path):
     assert reopened.freeze_card_batch("default", "t_12345678", "work") is None
 
 
+def test_wait_overlap_matches_only_the_covered_event():
+    event = {"pr": "a/b#1", "head": "a" * 40, "kind": "ci"}
+    wait = {"task_id": "t_12345678", "board": "default", "repo": "a/b",
+            "kind": "ci", "sha": "a" * 7}
+    match = lambda e, w: card_events.overlaps_wait(e, w, "default", "t_12345678")
+    assert match(event, wait)
+    assert not match(event, {**wait, "sha": "b" * 7})
+    assert not match(event, {**wait, "pr": 2})
+    assert not match(event, {**wait, "board": "other"})
+    review_wait = {**wait, "kind": "review", "pr": 1}
+    assert match({**event, "kind": "review"}, review_wait)
+    assert match({**event, "kind": "closed"}, review_wait)
+    assert not match({**event, "kind": "conversation comment"}, review_wait)
+    assert not match({**event, "kind": "review"}, {**review_wait, "pr": None})
+    assert match({**event, "kind": "merged"}, {**review_wait, "kind": "merged"})
+    assert not match({**event, "kind": "review"}, {**review_wait, "kind": "merged"})
+
+
 def test_batch_comment_is_body_free_and_has_no_url():
     batch = {"id": "a" * 32, "events": [
         {"pr": "a/b#1", "head": "b" * 40, "kind": "review", "login": "reviewer",

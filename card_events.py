@@ -5,6 +5,7 @@ snapshot after a partial GitHub response: doing so would silently lose events.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from . import core
@@ -104,6 +105,33 @@ def changes(previous: dict | None, current: dict, login: str, review_accounts: l
             continue
         events.append({**item, "head": head, "id": identity})
     return events
+
+
+def overlaps_wait(event: dict, wait: dict, board: str, card_id: str) -> bool:
+    """Whether a scheduled Advanced Kanban wait reports this precise event.
+
+    A commit-only CI wait is identified by repository and exact head; review and
+    merge waits require a PR number. Conversation and inline comments are never
+    covered by those waits.
+    """
+    if wait.get("board") != board or wait.get("task_id") != card_id:
+        return False
+    repo, separator, number = str(event.get("pr") or "").rpartition("#")
+    if not separator or not number.isdigit() or str(wait.get("repo") or "").casefold() != repo.casefold():
+        return False
+    pr = wait.get("pr")
+    if pr is not None and str(pr) != number:
+        return False
+    kind = wait.get("kind")
+    if kind == "ci" and event.get("kind") == "ci":
+        sha = str(wait.get("sha") or "").lower()
+        head = str(event.get("head") or "").lower()
+        return bool(re.fullmatch(r"[0-9a-f]{7,40}", sha) and core.HEAD_RE.fullmatch(head) and head.startswith(sha))
+    if pr is None:
+        return False
+    if kind == "review":
+        return event.get("kind") in ("review", "merged", "closed")
+    return kind == "merged" and event.get("kind") in ("merged", "closed")
 
 
 def batch_comment(batch: dict) -> str:
