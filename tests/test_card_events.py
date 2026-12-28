@@ -211,6 +211,29 @@ def test_batch_comment_is_body_free_and_has_no_url():
     assert text.endswith("Read the pull request live before acting.")
 
 
+def test_delivery_acknowledges_post_if_card_finishes_before_retry(tmp_path):
+    from types import SimpleNamespace
+    book = core.Origins(tmp_path / "origins.db")
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    before = card_events.snapshot(pr(), [], [], [])
+    after = card_events.snapshot(pr(), [activity(1, state="APPROVED")], [], [])
+    assert book.capture_card_events("a/b#1", before, "self", [], "coding")
+    assert book.capture_card_events("a/b#1", after, "self", [], "coding")
+    comments = []
+    task = SimpleNamespace(status="running")
+    kb = SimpleNamespace(get_task=lambda *_: task, list_comments=lambda *_: comments,
+                         add_comment=lambda _c, _id, author, body: comments.append(
+                             SimpleNamespace(author=author, body=body)))
+    acknowledge = book.acknowledge_card_batch
+    book.acknowledge_card_batch = lambda *_: False
+    assert not card_events.deliver_batch(book, kb, None, "default", "t_12345678", "coding")
+    book.acknowledge_card_batch = acknowledge
+    task.status = "done"
+    assert card_events.deliver_batch(book, kb, None, "default", "t_12345678", "coding")
+    assert len(comments) == 1
+    assert book.link("a/b", 1, "t_87654321", "default", "coding")
+
+
 def test_delivery_recovers_after_post_before_acknowledgement(tmp_path):
     from types import SimpleNamespace
     book = core.Origins(tmp_path / "origins.db")
