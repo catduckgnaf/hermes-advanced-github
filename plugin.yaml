@@ -52,6 +52,12 @@ config_schema:
     label: Notifications kept
     description: Newest notification threads mirrored (50 to 1000).
     default: 100
+  card_updates:
+    type: string
+    label: Kanban card updates
+    description: "auto reports linked pull request activity when Advanced Inbox is enabled in this profile; off disables card updates."
+    choices: [auto, 'off']
+    default: auto
   shared_mirror:
     type: boolean
     label: Share one mirror across profiles

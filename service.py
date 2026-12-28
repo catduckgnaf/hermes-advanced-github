@@ -122,7 +122,8 @@ def comments(repo: str, number: int, thread: Optional[str] = None, mirror: Optio
             m.close()
 
 
-LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
+LABELS = {"card_updates": "Kanban card updates",
+          "poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
           "shared_mirror": "Share one mirror across profiles", "ignored_repositories": "Ignored repositories",
           "read_cleanup_max_age_days": "Auto-clear read items older than (days, 0 = off)",
           "read_cleanup_max_items": "Auto-clear read items beyond count (0 = off)",
