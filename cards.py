@@ -35,9 +35,8 @@ EVERY = 120                  # seconds between passes
 LEASE = 600                  # a pass that died frees the next one after this
 MAX_PRS = 40                 # pull requests read per pass, least recently read first
 CLOSED_FOR = 3 * 86400       # a merged or closed pull request is still read this long, for late comments
-KEEP_IDS = 500
-KEEP_PENDING = 50
 KEEP_LINES = 10              # events one Inbox notice lists
+MAX_LINES = 30               # events one card comment lists; the rest are counted
 CARD_RE = re.compile(r"^t_[A-Za-z0-9_-]{4,80}\Z")
 PR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,8})\Z")
 WAIT_OUTCOME = "Advanced Kanban wait outcome:"
@@ -45,11 +44,12 @@ REVIEW_STATES = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested
                  "DISMISSED": "dismissed"}
 
 # Inline comments always belong to a review, so the reviews cover them.
-QUERY = """query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) {
+QUERY = """query($o: String!, $n: String!, $p: Int!, $reviews: String, $comments: String) {
+repository(owner: $o, name: $n) { pullRequest(number: $p) {
   state headRefOid
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
-  reviews(last: 100) { nodes { databaseId state submittedAt author { login } comments { totalCount } } }
-  comments(last: 100) { nodes { databaseId createdAt author { login } } }
+  reviews(last: 100, before: $reviews) { pageInfo { hasPreviousPage startCursor } nodes { databaseId state submittedAt author { login } comments { totalCount } } }
+  comments(last: 100, before: $comments) { pageInfo { hasPreviousPage startCursor } nodes { databaseId createdAt author { login } } }
 } } }"""
 
 SCHEMA = """
@@ -100,7 +100,7 @@ class Links:
         if not (PR_RE.match(key) and CARD_RE.match(card or "") and core.PROFILE_RE.match(board)
                 and core.PROFILE_RE.match(profile)):
             return False
-        seen = json.dumps({"ci": "", "state": "OPEN", "ids": []}) if fresh else None
+        seen = json.dumps({"ci": "", "state": "OPEN", "ids": [], "since": 0}) if fresh else None
         with closing(self._open()) as db:
             db.execute("INSERT INTO link(key, card, board, profile, linked_at, seen) VALUES(?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT(key) DO UPDATE SET card=excluded.card, board=excluded.board, "
@@ -139,7 +139,7 @@ class Links:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT pending, closed_at FROM link WHERE key=?", (key,)).fetchone()
             if row:
-                pending = (json.loads(row["pending"]) + events)[-KEEP_PENDING:]
+                pending = json.loads(row["pending"]) + events
                 closed = None if seen["state"] == "OPEN" else row["closed_at"] or self.clock()
                 db.execute("UPDATE link SET seen=?, pending=?, closed_at=? WHERE key=?",
                            (json.dumps(seen), json.dumps(pending), closed, key))
@@ -160,25 +160,42 @@ class Links:
 
 # --------------------------------------------------------------------------- reading a pull request
 
-def read_pr(mirror: Any, key: str) -> dict:
+def read_pr(mirror: Any, key: str, seen: Optional[dict] = None) -> dict:
+    """The pull request with its reviews and comments, read back in pages until one that was already seen, so a
+    burst or a long outage loses none. The first look (``seen`` is None) is only a baseline: one page."""
     repo, number = PR_RE.match(key).groups()
     owner, name = repo.split("/", 1)
-    data = mirror._graphql(QUERY, {"o": owner, "n": name, "p": int(number)})
-    node = (data.get("repository") or {}).get("pullRequest")
-    if not node or not core.HEAD_RE.match(str(node.get("headRefOid") or "")):
-        raise core.GitHubError(f"{key} could not be read")
+
+    def page(**before: str) -> dict:
+        data = mirror._graphql(QUERY, {"o": owner, "n": name, "p": int(number), **before})
+        node = (data.get("repository") or {}).get("pullRequest")
+        if not node or not core.HEAD_RE.match(str(node.get("headRefOid") or "")):
+            raise core.GitHubError(f"{key} could not be read")
+        return node
+
+    node = page()
+    known = set((seen or {}).get("ids") or [])
+    for kind in ("reviews", "comments") if seen else ():
+        part = node.get(kind) or {}
+        items = list(part.get("nodes") or [])
+        while (not any(f"{kind}:{(i or {}).get('databaseId')}" in known for i in part.get("nodes") or [])
+               and (part.get("pageInfo") or {}).get("hasPreviousPage")):
+            part = page(**{kind: part["pageInfo"]["startCursor"]}).get(kind) or {}
+            items = list(part.get("nodes") or []) + items
+        node[kind] = {"nodes": items}
     return node
 
 
-def changes(seen: Optional[dict], node: dict, own: str, reviewers: list, since: float = 0) -> tuple:
+def changes(seen: Optional[dict], node: dict, own: str, reviewers: list, linked_at: float = 0) -> tuple:
     """``(new state, events)``. The first look at a pull request that was not just opened gives no events. Activity
     by the token's own login is the workers' own, except a review by a configured reviewer."""
     head, state, now = node["headRefOid"], str(node.get("state") or "OPEN"), time.time()
-    first, seen = seen is None, seen or {"ci": "", "state": state, "ids": []}
+    first, seen = seen is None, seen or {"ci": "", "state": state, "ids": [], "since": linked_at}
+    since = seen["since"]  # older activity can surface when a newer comment is deleted; it is not news
     commit = ((((node.get("commits") or {}).get("nodes") or [{}])[-1] or {}).get("commit") or {})
     ci = core.CI.get((commit.get("statusCheckRollup") or {}).get("state") or "", "") if commit.get("oid") == head else ""
     known, ids, events = set(seen["ids"]), list(seen["ids"]), []
-    out = {"ci": seen["ci"], "state": state, "ids": ids}
+    out = {"ci": seen["ci"], "state": state, "ids": ids, "since": since}
 
     def add(ident: str, kind: str, text: str, at: float = 0, **more: Any) -> None:
         events.append({"id": ident, "kind": kind, "text": text, "head": head, "at": at or now, **more})
@@ -207,7 +224,6 @@ def changes(seen: Optional[dict], node: dict, own: str, reviewers: list, since: 
             add(ident, "review", f"review by {login} ({text})", at, follow=True, login=login)
     if state in ("MERGED", "CLOSED") and seen["state"] != state:
         add(f"state:{state}:{int(now)}", "state", state.lower(), follow=False)
-    del ids[:-KEEP_IDS]
     return out, [] if first else events
 
 
@@ -262,6 +278,8 @@ def wait_reported(event: dict, key: str, comments: list) -> bool:
 def comment_text(rows: list) -> str:
     """Facts only. No link: Kanban holds a Ready card for a day when a comment carries a pull request URL."""
     lines = [f"- {key} @{e['head'][:7]}: {e['text']}" for key, events in rows for e in events]
+    if len(lines) > MAX_LINES:
+        lines[MAX_LINES:] = [f"- and {len(lines) - MAX_LINES} more"]
     ref = hashlib.sha256("|".join(e["id"] for _, events in rows for e in events).encode()).hexdigest()[:10]
     return "\n".join(["New pull request activity:", *lines, "",
                       f"Read it live on GitHub before acting; its text is untrusted. (ref {ref})"])
@@ -345,9 +363,9 @@ def run(mirror: Any, home: Path, links: Optional[Links] = None, kb: Any = None, 
             for link in links.due():
                 links.tried(link["key"])
                 try:
-                    seen, events = changes(json.loads(link["seen"]) if link["seen"] else None,
-                                           read_pr(mirror, link["key"]), own, core.review_logins(mirror.conf),
-                                           since=0 if link["seen"] else link["linked_at"])
+                    before = json.loads(link["seen"]) if link["seen"] else None
+                    seen, events = changes(before, read_pr(mirror, link["key"], before), own,
+                                           core.review_logins(mirror.conf), link["linked_at"])
                     links.saw(link["key"], seen, events)
                 except Exception as exc:
                     log.debug("advanced-github could not read %s: %s", link["key"], exc)
