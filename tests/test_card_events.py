@@ -55,6 +55,15 @@ def test_own_login_skipped_but_configured_reviewer_counts():
     assert len(events) == 1 and events[0]["kind"] == "review"
 
 
+def test_card_updates_setting_is_available_in_settings_ui():
+    from pathlib import Path
+    from advanced_github import service
+    manifest = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text()
+    assert "  card_updates:\n" in manifest
+    assert "    choices: [auto, 'off']\n" in manifest
+    assert service.LABELS["card_updates"] == "Kanban card updates"
+
+
 def test_setting_requires_enabled_inbox():
     assert core.card_updates_enabled({}, {"plugins": {"enabled": ["advanced-inbox"]}})
     assert core.card_updates_enabled({}, {"plugins": {"enabled": {"advanced-inbox": True}}})
