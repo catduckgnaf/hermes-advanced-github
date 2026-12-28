@@ -581,7 +581,8 @@ def record_origin(tool_name: Any = None, args: Any = None, result: Any = None, s
             return False
         profile = profile or core.profile_name()
         try:
-            cards.link_worker(made[0], made[1], profile)
+            if core.card_updates_enabled(core.settings()):
+                cards.link_worker(made[0], made[1], profile)
         except Exception as exc:
             log.debug("advanced-github card not linked: %s", exc)
         return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id, profile)

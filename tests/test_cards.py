@@ -297,6 +297,10 @@ def test_a_pull_request_opened_by_a_worker_is_linked(tmp_path, monkeypatch):
     assert service.record_origin(**call) and not (tmp_path / "cards.db").exists()
     monkeypatch.setenv("HERMES_KANBAN_TASK", CARD)
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "side")
+    monkeypatch.setattr(core, "card_updates_enabled", lambda conf: False)
+    service.record_origin(**call)
+    assert not (tmp_path / "cards.db").exists()  # switched off: nothing is linked
+    monkeypatch.setattr(core, "card_updates_enabled", lambda conf: True)
     service.record_origin(**call)
     row = cards.Links().all()[0]
     assert (row["key"], row["card"], row["board"], row["profile"]) == (KEY, CARD, "side", "coding")

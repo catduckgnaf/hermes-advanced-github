@@ -128,7 +128,7 @@ Stored under `plugins.entries.advanced-github.settings`:
 | `review_accounts` | empty | more reviewer logins this profile may review as, comma separated (up to 8); shown under **Review as…** |
 | `review_profile` | `coding` | the profile a Review request is sent to |
 | `fallback_profile` | `coding` | where Work on comments goes when no session is recorded for the pull request |
-| `card_updates` | `auto` | `auto` reports activity on linked pull requests on their Kanban cards while Advanced Inbox is enabled in the profile whose gateway runs the board; `off` disables it |
+| `card_updates` | `auto` | `auto` reports activity on linked pull requests on their Kanban cards while Advanced Inbox is enabled in the profile whose gateway runs the board; `off` disables it. A worker's pull request is linked only when this is on in the worker's own profile too |
 | `merge_method` | `squash` | `squash`, `merge` or `rebase`, used by Merge and automatic merge |
 | `auto_repos` | empty | optional automation, off until a repository is listed: space or comma separated `owner/repo:step+step` with steps `review`, `own-review`, `work`, `merge` |
 | `auto_paused` | empty | `owner/repo` pauses every step for that repository, `owner/repo:step` one step; no code edit needed |
