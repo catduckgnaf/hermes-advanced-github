@@ -100,6 +100,19 @@ def test_origin_migration_preserves_rows_and_relink_keeps_origin(tmp_path):
     assert book.lookup("a/b", 2) is None
 
 
+def test_origin_pruning_preserves_card_links(tmp_path, monkeypatch):
+    book = core.Origins(tmp_path / "origins.db")
+    monkeypatch.setattr(core, "ORIGIN_KEEP", 1)
+    assert book.record("a/b", 1, "session-1", "", "coding", now=1)
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    assert book.record("a/b", 2, "session-2", "", "coding", now=2)
+    assert book.record("a/b", 3, "session-3", "", "coding", now=3)
+    assert book.linked_cards("coding") == [("a/b#1", "t_12345678", "default")]
+    assert book.lookup("a/b", 1)["session_id"] == "session-1"
+    assert book.lookup("a/b", 2) is None
+    assert book.lookup("a/b", 3)["session_id"] == "session-3"
+
+
 def test_batch_freeze_is_durable_and_keeps_later_events(tmp_path):
     path = tmp_path / "origins.db"
     book = core.Origins(path)

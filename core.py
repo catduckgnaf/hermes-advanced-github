@@ -430,7 +430,10 @@ class Origins:
                 done = db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at) VALUES(?, ?, ?, ?, ?)",
                                   (f"{repo}#{number}", session_id, conversation_id, profile,
                                    time.time() if now is None else now)).rowcount == 1
-                db.execute("DELETE FROM origin WHERE key NOT IN (SELECT key FROM origin ORDER BY created_at DESC LIMIT ?)",
+                # A linked card is durable state, not a disposable session origin.
+                # Pruning it would orphan its event queue and silently stop updates.
+                db.execute("DELETE FROM origin WHERE card_id='' AND key NOT IN "
+                           "(SELECT key FROM origin WHERE card_id='' ORDER BY created_at DESC LIMIT ?)",
                            (ORIGIN_KEEP,))
                 return done
         except (sqlite3.Error, OSError):
