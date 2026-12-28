@@ -537,6 +537,16 @@ class Origins:
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
             return False
 
+    def existing_card_batch(self, board: str, card_id: str, profile: str) -> Optional[dict]:
+        """Read an unfinished batch without consuming any queued events."""
+        try:
+            with closing(self._open()) as db:
+                row = db.execute("SELECT batch_id, events FROM card_batch WHERE board=? AND card_id=? AND profile=?",
+                                 (board, card_id, profile)).fetchone()
+            return {"id": row[0], "events": json.loads(row[1])} if row else None
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return None
+
     def freeze_card_batch(self, board: str, card_id: str, profile: str) -> Optional[dict]:
         """Freeze one card's pending events before delivery, reusing an unfinished batch.
 

@@ -189,9 +189,13 @@ def deliver_batch(origins: Any, kb: Any, conn: Any, board: str, card_id: str, pr
     """
     try:
         task = kb.get_task(conn, card_id)
-        if task is None or task.status in ("done", "archived"):
+        if task is None:
             return False
-        batch = origins.freeze_card_batch(board, card_id, profile)
+        closed = task.status in ("done", "archived")
+        # A completed card must not receive a new comment or freeze new events.
+        # Still acknowledge a prior post if the process died before its ack.
+        batch = (origins.existing_card_batch(board, card_id, profile) if closed
+                 else origins.freeze_card_batch(board, card_id, profile))
         if not batch:
             return False
         text = batch_comment(batch)
@@ -200,6 +204,8 @@ def deliver_batch(origins: Any, kb: Any, conn: Any, board: str, card_id: str, pr
                    (comment.body or "").split("\n", 1)[0] == marker
                    for comment in kb.list_comments(conn, card_id))
         if not seen:
+            if closed:
+                return False
             result = kb.add_comment(conn, card_id, "advanced-github", text)
             if result is False:
                 return False
