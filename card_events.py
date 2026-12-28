@@ -10,6 +10,50 @@ from typing import Any
 from . import core
 
 
+CI_QUERY = """query($o: String!, $n: String!, $p: Int!) {
+  repository(owner: $o, name: $n) { pullRequest(number: $p) {
+    headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+  } }
+}"""
+
+
+def _all_pages(mirror: Any, path: str) -> list[dict]:
+    """Read every page; a failure or malformed response invalidates the whole look."""
+    items = []
+    for page in range(1, 1001):
+        _, _, batch = mirror._call("GET", f"{path}?per_page=100&page={page}")
+        if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
+            raise core.GitHubError("GitHub returned incomplete PR activity")
+        items.extend(batch)
+        if len(batch) < 100:
+            return items
+    raise core.GitHubError("GitHub PR activity exceeded the page limit")
+
+
+def fetch_snapshot(mirror: Any, repo: str, number: int) -> dict:
+    """Read a linked PR and complete activity; fail rather than baseline partial data."""
+    if not core.REPO_RE.fullmatch(repo) or not isinstance(number, int) or number < 1:
+        raise ValueError("Invalid pull request")
+    _, _, pr = mirror._call("GET", f"/repos/{repo}/pulls/{number}")
+    if not isinstance(pr, dict):
+        raise core.GitHubError("GitHub did not return the PR")
+    prefix = f"/repos/{repo}"
+    reviews = _all_pages(mirror, f"{prefix}/pulls/{number}/reviews")
+    conversation = _all_pages(mirror, f"{prefix}/issues/{number}/comments")
+    inline = _all_pages(mirror, f"{prefix}/pulls/{number}/comments")
+    current = snapshot(pr, reviews, conversation, inline)
+    owner, name = repo.split("/", 1)
+    answer = mirror._graphql(CI_QUERY, {"o": owner, "n": name, "p": number})
+    node = ((answer.get("repository") or {}).get("pullRequest") or {})
+    commits = ((node.get("commits") or {}).get("nodes") or [])
+    commit = ((commits[-1] or {}).get("commit") or {}) if commits else {}
+    if node.get("headRefOid") != current["head"] or commit.get("oid") != current["head"]:
+        raise core.GitHubError("PR head changed or CI head was unavailable")
+    rollup = (commit.get("statusCheckRollup") or {}).get("state") or ""
+    current["ci"] = core.CI.get(rollup, "")
+    return current
+
+
 def snapshot(pr: dict, reviews: list[dict], conversation: list[dict], inline: list[dict]) -> dict:
     """Normalize GitHub REST records without storing bodies, paths, or URLs."""
     head = str((pr.get("head") or {}).get("sha") or "").lower()

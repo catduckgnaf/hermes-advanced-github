@@ -1,5 +1,5 @@
 """Body-free event detection for linked cards."""
-from advanced_github import card_events
+from advanced_github import card_events, core
 
 
 def pr(state="open", merged_at=None, head="a" * 40):
@@ -46,3 +46,27 @@ def test_own_login_skipped_but_configured_reviewer_counts():
     assert card_events.changes(before, after, "self", []) == []
     events = card_events.changes(before, after, "self", ["Self"])
     assert len(events) == 1 and events[0]["kind"] == "review"
+
+
+def test_setting_requires_enabled_inbox():
+    assert core.card_updates_enabled({}, {"plugins": {"enabled": ["advanced-inbox"]}})
+    assert core.card_updates_enabled({}, {"plugins": {"enabled": {"advanced-inbox": True}}})
+    assert not core.card_updates_enabled({"card_updates": "off"}, {"plugins": {"enabled": ["advanced-inbox"]}})
+    assert not core.card_updates_enabled({}, {"plugins": {"enabled": {"advanced-inbox": False}}})
+    assert not core.card_updates_enabled({}, {})
+
+
+def test_origin_migration_preserves_rows_and_relink_keeps_origin(tmp_path):
+    import sqlite3
+    path = tmp_path / "origins.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE origin(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+                   "conversation_id TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL, created_at REAL NOT NULL)")
+        db.execute("INSERT INTO origin VALUES ('a/b#1', 'session', '', 'work', 1)")
+    book = core.Origins(path)
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    assert book.lookup("a/b", 1) == {"session_id": "session", "conversation_id": "", "profile": "work"}
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT card_id, board, card_profile FROM origin").fetchone() == ("t_12345678", "default", "coding")
+    assert book.link("a/b", 2, "t_87654321", "default", "work")
+    assert book.lookup("a/b", 2) is None

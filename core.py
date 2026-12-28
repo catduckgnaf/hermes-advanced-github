@@ -60,7 +60,7 @@ DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ign
             # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
             # offered too. Empty means "none configured": the token's own login is then the only choice.
             "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
-            "merge_method": "squash",
+            "merge_method": "squash", "card_updates": "auto",
             # Which review buttons a pull request row has, for your own repositories and for everyone else's:
             # ``post`` (a background review that posts), ``local`` (a review in a chat) or ``both``.
             "own_repo_review": "post", "outside_repo_review": "post",
@@ -203,6 +203,23 @@ def settings() -> dict:
     except Exception:
         pass
     return out
+
+
+def card_updates_enabled(conf: dict, config: Optional[dict] = None) -> bool:
+    """Only enable automatic card comments when Inbox is enabled in this profile."""
+    if str(conf.get("card_updates") or "auto").strip().lower() != "auto":
+        return False
+    try:
+        if config is None:
+            from hermes_cli.config import load_config_readonly
+            config = load_config_readonly() or {}
+        plugins = config.get("plugins") or {}
+        enabled = plugins.get("enabled") or []
+        if isinstance(enabled, dict):
+            return bool(enabled.get("advanced-inbox"))
+        return isinstance(enabled, (list, tuple)) and "advanced-inbox" in enabled
+    except Exception:
+        return False
 
 
 def _int(value: Any, default: int, low: int, high: int) -> int:
@@ -379,12 +396,20 @@ class Origins:
                    "conversation_id TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL, created_at REAL NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY, at REAL NOT NULL)")
         # Additive migration: preserve every existing session origin while attaching Kanban data.
-        columns = {row[1] for row in db.execute("PRAGMA table_info(origin)")}
-        for name, declaration in (("card_id", "TEXT NOT NULL DEFAULT ''"), ("board", "TEXT NOT NULL DEFAULT ''")):
-            if name not in columns:
-                db.execute(f"ALTER TABLE origin ADD COLUMN {name} {declaration}")
-        db.execute("CREATE TABLE IF NOT EXISTS card_event (key TEXT PRIMARY KEY, snapshot TEXT NOT NULL, "
-                   "reported TEXT NOT NULL DEFAULT '[]')")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(origin)")}
+            for name, declaration in (("card_id", "TEXT NOT NULL DEFAULT ''"), ("board", "TEXT NOT NULL DEFAULT ''"),
+                                      ("card_profile", "TEXT NOT NULL DEFAULT ''")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE origin ADD COLUMN {name} {declaration}")
+            db.execute("CREATE TABLE IF NOT EXISTS card_event (key TEXT PRIMARY KEY, snapshot TEXT NOT NULL, "
+                       "reported TEXT NOT NULL DEFAULT '[]')")
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            db.close()
+            raise
         return db
 
     def record(self, repo: Any, number: Any, session_id: Any, conversation_id: Any, profile: Any,
@@ -413,27 +438,29 @@ class Origins:
         """The recorded origin and optional Kanban card for ``repo#number``."""
         try:
             with closing(self._open()) as db:
-                row = db.execute("SELECT session_id, conversation_id, profile, card_id, board FROM origin WHERE key=?",
+                row = db.execute("SELECT session_id, conversation_id, profile FROM origin WHERE key=?",
                                  (f"{repo}#{int(number)}",)).fetchone()
         except (sqlite3.Error, OSError, TypeError, ValueError):
             return None
-        if not row or (row[0] and not SESSION_RE.match(row[0])) or not PROFILE_RE.match(row[2] or ""):
+        if not row or not SESSION_RE.match(row[0] or "") or not PROFILE_RE.match(row[2] or ""):
             return None
-        return {"session_id": row[0], "conversation_id": row[1] or "", "profile": row[2],
-                "card_id": row[3] or "", "board": row[4] or ""}
+        return {"session_id": row[0], "conversation_id": row[1] or "", "profile": row[2]}
 
-    def link(self, repo: Any, number: Any, card_id: Any, board: Any = "") -> bool:
-        """Attach or relink a valid PR to a Kanban card, preserving an existing session origin."""
+    def link(self, repo: Any, number: Any, card_id: Any, board: Any = "", profile: Any = None) -> bool:
+        """Attach or relink a valid PR to a card owned by the calling profile."""
         try:
-            repo, number, card_id, board = str(repo or ""), int(number), str(card_id or ""), str(board or "")
-            if not REPO_RE.fullmatch(repo) or number < 1 or not re.fullmatch(r"t_[a-zA-Z0-9_-]{4,80}", card_id):
+            repo, number, card_id, board = str(repo or ""), int(number), str(card_id or ""), str(board or "default")
+            profile = str(profile or profile_name())
+            if (not REPO_RE.fullmatch(repo) or number < 1 or not re.fullmatch(r"t_[a-zA-Z0-9_-]{4,80}", card_id)
+                    or not PROFILE_RE.fullmatch(profile) or not PROFILE_RE.fullmatch(board)):
                 return False
             with closing(self._open()) as db:
                 db.execute("BEGIN IMMEDIATE")
-                db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at,card_id,board) "
-                           "VALUES(?, '', '', 'coding', ?, ?, ?)", (f"{repo}#{number}", time.time(), card_id, board))
-                changed = db.execute("UPDATE origin SET card_id=?, board=? WHERE key=?",
-                                     (card_id, board, f"{repo}#{number}")).rowcount == 1
+                key = f"{repo}#{number}"
+                db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at,card_id,board,card_profile) "
+                           "VALUES(?, '', '', ?, ?, ?, ?, ?)", (key, profile, time.time(), card_id, board, profile))
+                changed = db.execute("UPDATE origin SET card_id=?, board=?, card_profile=? WHERE key=?",
+                                     (card_id, board, profile, key)).rowcount == 1
                 db.execute("COMMIT")
                 return changed
         except (sqlite3.Error, OSError, TypeError, ValueError):

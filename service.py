@@ -580,18 +580,22 @@ def record_origin(tool_name: Any = None, args: Any = None, result: Any = None, s
         made = core.pr_created_by(tool_name, args, result, status, error_type)
         if not made:
             return False
-        return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id,
-                                                  profile or core.profile_name()) and _link_worker_card(origins or core.Origins(), made)
+        owner = profile or core.profile_name()
+        book = origins or core.Origins()
+        recorded = book.record(made[0], made[1], session_id, conversation_id, owner)
+        if recorded:
+            _link_worker_card(book, made, owner)
+        return recorded
     except Exception as exc:
         log.debug("advanced-github origin not recorded: %s", exc)
         return False
 
 
-def _link_worker_card(origins: core.Origins, made: tuple) -> bool:
+def _link_worker_card(origins: core.Origins, made: tuple, profile: str) -> bool:
     card_id = os.environ.get("HERMES_KANBAN_TASK", "")
     board = os.environ.get("HERMES_KANBAN_BOARD", "default")
     if card_id:
-        return origins.link(made[0], made[1], card_id, board)
+        return origins.link(made[0], made[1], card_id, board, profile)
     return True
 
 
