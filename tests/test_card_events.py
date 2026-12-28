@@ -133,6 +133,24 @@ def test_wait_overlap_matches_only_the_covered_event():
     assert not match({**event, "kind": "review"}, {**review_wait, "kind": "merged"})
 
 
+def test_wait_does_not_cover_activity_observed_before_registration(tmp_path, monkeypatch):
+    book = core.Origins(tmp_path / "origins.db")
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    before = card_events.snapshot(pr(), [], [], [])
+    after = card_events.snapshot(pr(), [activity(1, state="APPROVED")], [], [])
+    monkeypatch.setattr(core.time, "time", lambda: 100.0)
+    assert book.capture_card_events("a/b#1", before, "self", [], "coding")
+    assert book.capture_card_events("a/b#1", after, "self", [], "coding")
+    batch = book.freeze_card_batch("default", "t_12345678", "coding")
+    event = batch["events"][0]
+    assert event["observed_at"] == 100.0
+    wait = {"task_id": "t_12345678", "board": "default", "repo": "a/b",
+            "kind": "review", "pr": 1, "created": 101.0}
+    assert not card_events.overlaps_wait(event, wait, "default", "t_12345678")
+    assert card_events.overlaps_wait(event, {**wait, "created": 99.0}, "default", "t_12345678")
+    assert not card_events.overlaps_wait(event, {**wait, "created": None}, "default", "t_12345678")
+
+
 def test_batch_comment_is_body_free_and_has_no_url():
     batch = {"id": "a" * 32, "events": [
         {"pr": "a/b#1", "head": "b" * 40, "kind": "review", "login": "reviewer",
