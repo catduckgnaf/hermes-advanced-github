@@ -79,7 +79,7 @@ def snapshot(pr: dict, reviews: list[dict], conversation: list[dict], inline: li
                     raise ValueError("GitHub returned an unknown review state")
                 event["state"] = status
                 submitted = item.get("submitted_at")
-                if isinstance(submitted, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\dZ", submitted):
+                if isinstance(submitted, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", submitted):
                     event["submitted_at"] = submitted
             events[f"{kind}:{identity}"] = event
     return {"head": head, "state": state, "activity": events}
