@@ -56,6 +56,24 @@ def test_setting_requires_enabled_inbox():
     assert not core.card_updates_enabled({}, {})
 
 
+def test_capture_baselines_and_persists_events_across_restarts(tmp_path):
+    import json
+    import sqlite3
+    path = tmp_path / "origins.db"
+    book = core.Origins(path)
+    before = card_events.snapshot(pr(), [], [], [])
+    after = card_events.snapshot(pr(), [activity(4, state="APPROVED")], [], [])
+    assert not book.capture_card_events("a/b#1", before, "self", [])
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    assert book.capture_card_events("a/b#1", before, "self", [])
+    assert core.Origins(path).capture_card_events("a/b#1", after, "self", [])
+    assert core.Origins(path).capture_card_events("a/b#1", after, "self", [])
+    with sqlite3.connect(path) as db:
+        saved = json.loads(db.execute("SELECT reported FROM card_event WHERE key='a/b#1'").fetchone()[0])
+    assert len(saved) == 1 and saved[0]["kind"] == "review"
+    assert "untrusted" not in str(saved)
+
+
 def test_origin_migration_preserves_rows_and_relink_keeps_origin(tmp_path):
     import sqlite3
     path = tmp_path / "origins.db"

@@ -483,6 +483,31 @@ class Origins:
         except (sqlite3.Error, OSError, TypeError):
             return False
 
+    def capture_card_events(self, key: str, snapshot: dict, login: str, reviewers: list[str]) -> bool:
+        """Atomically advance a linked PR snapshot and retain detected events for delivery.
+
+        Serializing the comparison with the write prevents two pollers from recording
+        the same transition from the same baseline. The first look is silent.
+        """
+        from . import card_events
+        try:
+            with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                linked = db.execute("SELECT card_id FROM origin WHERE key=? AND card_id != ''", (key,)).fetchone()
+                if not linked:
+                    db.execute("ROLLBACK")
+                    return False
+                row = db.execute("SELECT snapshot, reported FROM card_event WHERE key=?", (key,)).fetchone()
+                previous = json.loads(row[0]) if row else None
+                pending = json.loads(row[1]) if row else []
+                pending.extend(card_events.changes(previous, snapshot, login, reviewers))
+                db.execute("INSERT OR REPLACE INTO card_event(key,snapshot,reported) VALUES(?,?,?)",
+                           (key, json.dumps(snapshot, sort_keys=True), json.dumps(pending, sort_keys=True)))
+                db.execute("COMMIT")
+                return True
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+            return False
+
     def claim(self, key: str, now: Optional[float] = None, window: int = DISPATCH_WINDOW) -> bool:
         """``False`` when the same request was made less than ``window`` seconds ago (a double click). A damaged
         file never blocks a request: it only stops the double-click guard."""
