@@ -3,12 +3,11 @@ renders a page: GitHub errors become ``{"ok": False, "message": ...}`` or the ``
 from __future__ import annotations
 
 import logging
-import os
 import re
 import time
 from typing import Any, Optional
 
-from . import auto, core, ledger, runs as runbook
+from . import auto, cards, core, ledger, runs as runbook
 
 log = logging.getLogger("advanced-github")
 
@@ -122,8 +121,7 @@ def comments(repo: str, number: int, thread: Optional[str] = None, mirror: Optio
             m.close()
 
 
-LABELS = {"card_updates": "Kanban card updates",
-          "poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
+LABELS = {"card_updates": "Kanban card updates", "poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
           "shared_mirror": "Share one mirror across profiles", "ignored_repositories": "Ignored repositories",
           "read_cleanup_max_age_days": "Auto-clear read items older than (days, 0 = off)",
           "read_cleanup_max_items": "Auto-clear read items beyond count (0 = off)",
@@ -581,23 +579,15 @@ def record_origin(tool_name: Any = None, args: Any = None, result: Any = None, s
         made = core.pr_created_by(tool_name, args, result, status, error_type)
         if not made:
             return False
-        owner = profile or core.profile_name()
-        book = origins or core.Origins()
-        recorded = book.record(made[0], made[1], session_id, conversation_id, owner)
-        if recorded:
-            _link_worker_card(book, made, owner)
-        return recorded
+        profile = profile or core.profile_name()
+        try:
+            cards.link_worker(made[0], made[1], profile)
+        except Exception as exc:
+            log.debug("advanced-github card not linked: %s", exc)
+        return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id, profile)
     except Exception as exc:
         log.debug("advanced-github origin not recorded: %s", exc)
         return False
-
-
-def _link_worker_card(origins: core.Origins, made: tuple, profile: str) -> bool:
-    card_id = os.environ.get("HERMES_KANBAN_TASK", "")
-    board = os.environ.get("HERMES_KANBAN_BOARD", "default")
-    if card_id:
-        return origins.link(made[0], made[1], card_id, board, profile)
-    return True
 
 
 def settings_view() -> dict:
@@ -613,71 +603,15 @@ def settings_view() -> dict:
             "fields": [{"key": k, "label": v, "value": conf.get(k)} for k, v in LABELS.items()]}
 
 
-def capture_card_activity(mirror: core.Mirror, origins: core.Origins, profile: str) -> None:
-    """Snapshot linked PRs under a process lock; a partial GitHub read changes nothing."""
-    import fcntl
-    from . import card_events
-    try:
-        origins.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(origins.path.parent / "card-events.lock", "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            login = mirror.meta("login")
-            if not core.LOGIN_RE.fullmatch(login or ""):
-                return
-            for key, _card, _board in origins.linked_cards(profile):
-                try:
-                    repo, number = key.rsplit("#", 1)
-                    current = card_events.fetch_snapshot(mirror, repo, int(number))
-                    origins.capture_card_events(key, current, login, core.review_logins(mirror.conf), profile)
-                except Exception as exc:
-                    log.debug("advanced-github card activity not captured: %s", exc)
-    except Exception as exc:
-        log.debug("advanced-github card capture unavailable: %s", exc)
-
-
-def deliver_card_activity(origins: core.Origins, profile: str, kb: Any, connect: Any) -> None:
-    """Deliver at most one durable batch per linked card under the process lock.
-
-    Callers must resolve scheduled-wait overlap before enabling this in the poll.
-    Errors are isolated per card so a broken board cannot stop other deliveries.
-    """
-    import fcntl
-    from . import card_events
-    try:
-        origins.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(origins.path.parent / "card-events.lock", "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            cards = {(board, card) for _key, card, board in origins.linked_cards(profile)}
-            for board, card in sorted(cards):
-                conn = None
-                try:
-                    conn = connect(board=board)
-                    card_events.deliver_batch(origins, kb, conn, board, card, profile)
-                except Exception as exc:
-                    log.debug("advanced-github card delivery unavailable: %s", exc)
-                finally:
-                    if conn is not None:
-                        conn.close()
-    except Exception as exc:
-        log.debug("advanced-github card delivery unavailable: %s", exc)
-
-
-def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None,
-         card_profile: str = "", card_enabled: bool = False, **_: Any) -> None:
+def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None, cards_home: Any = None, **_: Any) -> None:
     """Gateway hook: poll when due, then run the opted-in repositories' automation (its merge step; review and work
     are queued for the page). ``mirror``, ``ledger`` and ``origins`` are built by the caller in the hook's profile
     scope, so a worker thread never reads another profile's config, token or files. Never raises."""
     try:
-        polled = refresh(mirror=mirror)
+        refresh(mirror=mirror)
         if mirror is not None:
-            if card_enabled and origins is not None and polled.get("ok") and polled.get("result") != "skipped":
-                capture_card_activity(mirror, origins, card_profile)
+            if cards_home is not None:  # on its own clock: an open page may have done this minute's poll already
+                cards.run(mirror, cards_home)
             auto_pass(mirror=mirror, ledger=ledger, origins=origins)
     except Exception as exc:
         log.debug("advanced-github poll failed: %s", exc)

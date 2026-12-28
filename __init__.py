@@ -7,14 +7,14 @@ unsubscribe a thread, which goes straight back to GitHub. One CLI command; two h
 """
 from __future__ import annotations
 
-import re
+import json
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from . import auto, core, service
+from . import auto, cards, core, service
 
 _last: dict[str, float] = {}  # per mirror path
 _lock = threading.Lock()
@@ -41,7 +41,7 @@ def _on_tick(dry_run: bool = False, **_: Any) -> None:
     kept = Path(where) / "origins.db"  # as core.origins_path(), from the values resolved above
     threading.Thread(target=service.tick, name="advanced-github", daemon=True, kwargs={
         "mirror": mirror, "ledger": auto.Ledger(kept), "origins": core.Origins(kept),
-        "card_profile": core.profile_name(), "card_enabled": core.card_updates_enabled(conf)}).start()
+        "cards_home": core.profile_home() if core.card_updates_enabled(conf) else None}).start()
 
 
 def _cli_setup(parser: Any) -> None:
@@ -50,10 +50,10 @@ def _cli_setup(parser: Any) -> None:
     ls = sub.add_parser("list", help="List notifications from the local mirror")
     ls.add_argument("--all", action="store_true", help="Include read ones")
     sub.add_parser("status", help="Last poll, last error, unread count")
-    link = sub.add_parser("link", help="Link a pull request to a Kanban card")
-    link.add_argument("pull_request", help="owner/repo#N")
-    link.add_argument("card_id", help="Kanban card id, such as t_abc12345")
-    link.add_argument("--board", default="default", help="Kanban board slug (default: default)")
+    ln = sub.add_parser("link", help="Report a pull request's activity on a Kanban card; without arguments, list the links")
+    ln.add_argument("pull_request", nargs="?", help="owner/repo#N")
+    ln.add_argument("card", nargs="?", help="Kanban card id")
+    ln.add_argument("--board", default="", help="Kanban board (default: default)")
 
 
 def _cli(args: Any) -> None:
@@ -62,10 +62,16 @@ def _cli(args: Any) -> None:
         print(out.get("result") or out.get("message"))
         sys.exit(0 if out.get("ok") else 1)
     if args.gh_cmd == "link":
-        match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,8})", args.pull_request)
-        ok = bool(match and core.Origins().link(match[1], int(match[2]), args.card_id, args.board))
-        print("Linked." if ok else "Invalid pull request or card id.")
-        sys.exit(0 if ok else 1)
+        if not args.pull_request:
+            for row in cards.Links().all():
+                print(f"{row['key']:<48} {row['card']} ({row['board']}) {len(json.loads(row['pending']))} pending")
+            return
+        try:
+            print(cards.link_by_hand(args.pull_request, args.card or "", args.board))
+        except Exception as exc:
+            print(f"Not linked: {exc}")
+            sys.exit(1)
+        return
     with core.Mirror() as m:
         if args.gh_cmd == "status":
             st, n = m.status(), m.counts()

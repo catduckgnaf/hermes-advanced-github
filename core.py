@@ -206,18 +206,15 @@ def settings() -> dict:
 
 
 def card_updates_enabled(conf: dict, config: Optional[dict] = None) -> bool:
-    """Only enable automatic card comments when Inbox is enabled in this profile."""
-    if str(conf.get("card_updates") or "auto").strip().lower() != "auto":
+    """``card_updates: auto`` (the default) while Advanced Inbox is enabled in this profile. Anything else, also
+    YAML's bare ``off``, is off."""
+    if str(conf.get("card_updates", "auto")).strip().lower() != "auto":
         return False
     try:
         if config is None:
             from hermes_cli.config import load_config_readonly
             config = load_config_readonly() or {}
-        plugins = config.get("plugins") or {}
-        enabled = plugins.get("enabled") or []
-        if isinstance(enabled, dict):
-            return bool(enabled.get("advanced-inbox"))
-        return isinstance(enabled, (list, tuple)) and "advanced-inbox" in enabled
+        return "advanced-inbox" in ((config.get("plugins") or {}).get("enabled") or [])
     except Exception:
         return False
 
@@ -395,23 +392,6 @@ class Origins:
         db.execute("CREATE TABLE IF NOT EXISTS origin(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
                    "conversation_id TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL, created_at REAL NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY, at REAL NOT NULL)")
-        # Additive migration: preserve every existing session origin while attaching Kanban data.
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            columns = {row[1] for row in db.execute("PRAGMA table_info(origin)")}
-            for name, declaration in (("card_id", "TEXT NOT NULL DEFAULT ''"), ("board", "TEXT NOT NULL DEFAULT ''"),
-                                      ("card_profile", "TEXT NOT NULL DEFAULT ''")):
-                if name not in columns:
-                    db.execute(f"ALTER TABLE origin ADD COLUMN {name} {declaration}")
-            db.execute("CREATE TABLE IF NOT EXISTS card_event (key TEXT PRIMARY KEY, snapshot TEXT NOT NULL, "
-                       "reported TEXT NOT NULL DEFAULT '[]')")
-            db.execute("CREATE TABLE IF NOT EXISTS card_batch (board TEXT NOT NULL, card_id TEXT NOT NULL, "
-                       "profile TEXT NOT NULL, batch_id TEXT NOT NULL, events TEXT NOT NULL, PRIMARY KEY(board, card_id, profile))")
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            db.close()
-            raise
         return db
 
     def record(self, repo: Any, number: Any, session_id: Any, conversation_id: Any, profile: Any,
@@ -427,20 +407,17 @@ class Origins:
             return False
         try:
             with closing(self._open()) as db:
-                done = db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at) VALUES(?, ?, ?, ?, ?)",
+                done = db.execute("INSERT OR IGNORE INTO origin VALUES(?, ?, ?, ?, ?)",
                                   (f"{repo}#{number}", session_id, conversation_id, profile,
                                    time.time() if now is None else now)).rowcount == 1
-                # A linked card is durable state, not a disposable session origin.
-                # Pruning it would orphan its event queue and silently stop updates.
-                db.execute("DELETE FROM origin WHERE card_id='' AND key NOT IN "
-                           "(SELECT key FROM origin WHERE card_id='' ORDER BY created_at DESC LIMIT ?)",
+                db.execute("DELETE FROM origin WHERE key NOT IN (SELECT key FROM origin ORDER BY created_at DESC LIMIT ?)",
                            (ORIGIN_KEEP,))
                 return done
         except (sqlite3.Error, OSError):
             return False
 
     def lookup(self, repo: str, number: int) -> Optional[dict]:
-        """The recorded origin and optional Kanban card for ``repo#number``."""
+        """The recorded origin of ``repo#number`` (``session_id``, ``conversation_id``, ``profile``) or ``None``."""
         try:
             with closing(self._open()) as db:
                 row = db.execute("SELECT session_id, conversation_id, profile FROM origin WHERE key=?",
@@ -450,186 +427,6 @@ class Origins:
         if not row or not SESSION_RE.match(row[0] or "") or not PROFILE_RE.match(row[2] or ""):
             return None
         return {"session_id": row[0], "conversation_id": row[1] or "", "profile": row[2]}
-
-    def link(self, repo: Any, number: Any, card_id: Any, board: Any = "", profile: Any = None) -> bool:
-        """Attach or relink a valid PR to a card owned by the calling profile."""
-        try:
-            repo, number, card_id, board = str(repo or ""), int(number), str(card_id or ""), str(board or "default")
-            profile = str(profile or profile_name())
-            if (not REPO_RE.fullmatch(repo) or number < 1 or not re.fullmatch(r"t_[a-zA-Z0-9_-]{4,80}", card_id)
-                    or not PROFILE_RE.fullmatch(profile) or not PROFILE_RE.fullmatch(board)):
-                return False
-            with closing(self._open()) as db:
-                db.execute("BEGIN IMMEDIATE")
-                key = f"{repo}#{number}"
-                old = db.execute("SELECT board, card_id, card_profile FROM origin WHERE key=?", (key,)).fetchone()
-                if old and old != (board, card_id, profile):
-                    frozen = db.execute("SELECT events FROM card_batch WHERE board=? AND card_id=? AND profile=?", old).fetchone()
-                    if frozen:
-                        events = json.loads(frozen[0])
-                        if not isinstance(events, list) or any(not isinstance(event, dict) or event.get("pr") == key for event in events):
-                            # The old card may already have received this batch. Do not
-                            # move or discard it until delivery has acknowledged it.
-                            db.execute("ROLLBACK")
-                            return False
-                db.execute("INSERT OR IGNORE INTO origin(key,session_id,conversation_id,profile,created_at,card_id,board,card_profile) "
-                           "VALUES(?, '', '', ?, ?, ?, ?, ?)", (key, profile, time.time(), card_id, board, profile))
-                changed = db.execute("UPDATE origin SET card_id=?, board=?, card_profile=? WHERE key=?",
-                                     (card_id, board, profile, key)).rowcount == 1
-                db.execute("COMMIT")
-                return changed
-        except (sqlite3.Error, OSError, TypeError, ValueError):
-            return False
-
-    def event_snapshot(self, key: str) -> Optional[dict]:
-        try:
-            with closing(self._open()) as db:
-                row = db.execute("SELECT snapshot FROM card_event WHERE key=?", (key,)).fetchone()
-            return json.loads(row[0]) if row else None
-        except (sqlite3.Error, OSError, ValueError, TypeError):
-            return None
-
-    def save_event_snapshot(self, key: str, snapshot: dict) -> bool:
-        try:
-            with closing(self._open()) as db:
-                db.execute("INSERT OR REPLACE INTO card_event(key,snapshot,reported) VALUES(?,?,COALESCE((SELECT reported FROM card_event WHERE key=?),'[]'))",
-                           (key, json.dumps(snapshot, sort_keys=True), key))
-            return True
-        except (sqlite3.Error, OSError, TypeError):
-            return False
-
-    def linked_cards(self, profile: str) -> list[tuple[str, str, str]]:
-        """Return only links owned by the profile currently doing the polling."""
-        if not PROFILE_RE.fullmatch(profile or ""):
-            return []
-        try:
-            with closing(self._open()) as db:
-                return db.execute("SELECT key, card_id, board FROM origin WHERE card_profile=? AND card_id != ''",
-                                  (profile,)).fetchall()
-        except (sqlite3.Error, OSError):
-            return []
-
-    def capture_card_events(self, key: str, snapshot: dict, login: str, reviewers: list[str],
-                            profile: str = "") -> bool:
-        """Atomically advance a linked PR snapshot and retain detected events for delivery.
-
-        Serializing the comparison with the write prevents two pollers from recording
-        the same transition from the same baseline. The first look is silent.
-        """
-        from . import card_events
-        try:
-            with closing(self._open()) as db:
-                db.execute("BEGIN IMMEDIATE")
-                linked = db.execute("SELECT card_profile FROM origin WHERE key=? AND card_id != ''", (key,)).fetchone()
-                if not linked or (profile and linked[0] != profile):
-                    db.execute("ROLLBACK")
-                    return False
-                row = db.execute("SELECT snapshot, reported FROM card_event WHERE key=?", (key,)).fetchone()
-                previous = json.loads(row[0]) if row else None
-                pending = json.loads(row[1]) if row else []
-                observed_at = time.time()
-                pending.extend({**event, "observed_at": observed_at}
-                               for event in card_events.changes(previous, snapshot, login, reviewers))
-                db.execute("INSERT OR REPLACE INTO card_event(key,snapshot,reported) VALUES(?,?,?)",
-                           (key, json.dumps(snapshot, sort_keys=True), json.dumps(pending, sort_keys=True)))
-                db.execute("COMMIT")
-                return True
-        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
-            return False
-
-    def existing_card_batch(self, board: str, card_id: str, profile: str) -> Optional[dict]:
-        """Read an unfinished batch without consuming any queued events."""
-        try:
-            with closing(self._open()) as db:
-                row = db.execute("SELECT batch_id, events FROM card_batch WHERE board=? AND card_id=? AND profile=?",
-                                 (board, card_id, profile)).fetchone()
-            return {"id": row[0], "events": json.loads(row[1])} if row else None
-        except (sqlite3.Error, OSError, ValueError, TypeError):
-            return None
-
-    def freeze_card_batch(self, board: str, card_id: str, profile: str) -> Optional[dict]:
-        """Freeze one card's pending events before delivery, reusing an unfinished batch.
-
-        Freezing and removing the pending events are one transaction. A retry must
-        deliver the frozen batch before it consumes events captured later.
-        """
-        try:
-            with closing(self._open()) as db:
-                db.execute("BEGIN IMMEDIATE")
-                existing = db.execute("SELECT batch_id, events FROM card_batch WHERE board=? AND card_id=? AND profile=?",
-                                      (board, card_id, profile)).fetchone()
-                if existing:
-                    db.execute("COMMIT")
-                    return {"id": existing[0], "events": json.loads(existing[1])}
-                rows = db.execute("SELECT o.key, e.reported FROM origin o JOIN card_event e ON o.key=e.key "
-                                  "WHERE o.board=? AND o.card_id=? AND o.card_profile=? ORDER BY o.key",
-                                  (board, card_id, profile)).fetchall()
-                batch = []
-                for key, raw in rows:
-                    events = json.loads(raw)
-                    if not isinstance(events, list):
-                        raise ValueError("invalid event queue")
-                    batch.extend({"pr": key, **event} for event in events)
-                result = None
-                if batch:
-                    import uuid
-                    batch_id = uuid.uuid4().hex
-                    db.execute("INSERT INTO card_batch VALUES(?,?,?,?,?)",
-                               (board, card_id, profile, batch_id, json.dumps(batch, sort_keys=True)))
-                    for key, _raw in rows:
-                        db.execute("UPDATE card_event SET reported='[]' WHERE key=?", (key,))
-                    result = {"id": batch_id, "events": batch}
-                db.execute("COMMIT")
-                return result
-        except (sqlite3.Error, OSError, ValueError, TypeError):
-            return None
-
-    def return_card_batch(self, board: str, card_id: str, profile: str, batch_id: str) -> bool:
-        """Return an unposted batch to its PR queues atomically, oldest events first.
-
-        Caller must hold the delivery lock and establish that the marker is absent.
-        Any missing or invalid queue leaves the complete batch intact.
-        """
-        try:
-            with closing(self._open()) as db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT events FROM card_batch WHERE board=? AND card_id=? AND profile=? AND batch_id=?",
-                                 (board, card_id, profile, batch_id)).fetchone()
-                if not row:
-                    db.execute("ROLLBACK")
-                    return False
-                events = json.loads(row[0])
-                if not isinstance(events, list) or not events:
-                    raise ValueError("invalid batch")
-                grouped = {}
-                for event in events:
-                    if not isinstance(event, dict) or not isinstance(event.get("pr"), str):
-                        raise ValueError("invalid batch event")
-                    key = event["pr"]
-                    grouped.setdefault(key, []).append({k: v for k, v in event.items() if k != "pr"})
-                for key, pending in grouped.items():
-                    current = db.execute("SELECT reported FROM card_event WHERE key=?", (key,)).fetchone()
-                    if not current:
-                        raise ValueError("missing event queue")
-                    later = json.loads(current[0])
-                    if not isinstance(later, list):
-                        raise ValueError("invalid event queue")
-                    db.execute("UPDATE card_event SET reported=? WHERE key=?",
-                               (json.dumps(pending + later, sort_keys=True), key))
-                db.execute("DELETE FROM card_batch WHERE board=? AND card_id=? AND profile=? AND batch_id=?",
-                           (board, card_id, profile, batch_id))
-                db.execute("COMMIT")
-                return True
-        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
-            return False
-
-    def acknowledge_card_batch(self, board: str, card_id: str, profile: str, batch_id: str) -> bool:
-        try:
-            with closing(self._open()) as db:
-                return db.execute("DELETE FROM card_batch WHERE board=? AND card_id=? AND profile=? AND batch_id=?",
-                                  (board, card_id, profile, batch_id)).rowcount == 1
-        except (sqlite3.Error, OSError):
-            return False
 
     def claim(self, key: str, now: Optional[float] = None, window: int = DISPATCH_WINDOW) -> bool:
         """``False`` when the same request was made less than ``window`` seconds ago (a double click). A damaged

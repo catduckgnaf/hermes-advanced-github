@@ -233,7 +233,7 @@ def test_stored_origin_holds_only_ids_and_a_profile(tmp_path):
     cols = [r[1] for r in db.execute("PRAGMA table_info(origin)")]
     values = " ".join(str(v) for row in db.execute("SELECT * FROM origin") for v in row)
     db.close()
-    assert cols == ["key", "session_id", "conversation_id", "profile", "created_at", "card_id", "board", "card_profile"]
+    assert cols == ["key", "session_id", "conversation_id", "profile", "created_at"]
     assert "gh pr create" not in values and "body-file" not in values
 
 

@@ -1,7 +1,7 @@
 name: advanced-github
 label: Advanced GitHub
 kind: standalone
-version: 0.3.6
+version: 0.3.7
 author: catduck
 homepage: https://github.com/catduckgnaf/hermes-advanced-github
 image: https://raw.githubusercontent.com/catduckgnaf/hermes-advanced-github/main/assets/catalog-banner.png
@@ -10,7 +10,9 @@ description: >
   GitHub's Notifications API (GitHub has no webhook for it) with conditional requests, and batched GraphQL
   queries add state, CI and review to every pull request. Sort the inbox by Comments, Issues, PRs CI failing
   and PRs CI green; see PRs waiting on a maintainer, open PRs in your repos and reviews asked of you; open,
-  mark read, mark done or unsubscribe. Reads the profile's GITHUB_TOKEN. One CLI command and two hooks (the poll, and recording which session opened a pull request).
+  mark read, mark done or unsubscribe. Reads the profile's GITHUB_TOKEN. One CLI command and two hooks (the poll, and recording which
+  session and Kanban card opened a pull request). With Advanced Inbox, new activity on a pull request is commented on
+  the Kanban card that opened it, or posted as an Inbox notice when that card is finished.
 requires_hermes: ">=1.0.0"
 provides_tools: []
 hooks:
@@ -55,7 +57,7 @@ config_schema:
   card_updates:
     type: string
     label: Kanban card updates
-    description: "auto reports linked pull request activity when Advanced Inbox is enabled in this profile; off disables card updates."
+    description: "auto comments a linked pull request's CI, reviews and comments on its Kanban card while Advanced Inbox is enabled in the profile that runs the board, and posts one Inbox notice when the card is already finished. off does neither."
     choices: [auto, 'off']
     default: auto
   shared_mirror:
