@@ -638,6 +638,36 @@ def capture_card_activity(mirror: core.Mirror, origins: core.Origins, profile: s
         log.debug("advanced-github card capture unavailable: %s", exc)
 
 
+def deliver_card_activity(origins: core.Origins, profile: str, kb: Any, connect: Any) -> None:
+    """Deliver at most one durable batch per linked card under the process lock.
+
+    Callers must resolve scheduled-wait overlap before enabling this in the poll.
+    Errors are isolated per card so a broken board cannot stop other deliveries.
+    """
+    import fcntl
+    from . import card_events
+    try:
+        origins.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(origins.path.parent / "card-events.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            cards = {(board, card) for _key, card, board in origins.linked_cards(profile)}
+            for board, card in sorted(cards):
+                conn = None
+                try:
+                    conn = connect(board=board)
+                    card_events.deliver_batch(origins, kb, conn, board, card, profile)
+                except Exception as exc:
+                    log.debug("advanced-github card delivery unavailable: %s", exc)
+                finally:
+                    if conn is not None:
+                        conn.close()
+    except Exception as exc:
+        log.debug("advanced-github card delivery unavailable: %s", exc)
+
+
 def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None,
          card_profile: str = "", card_enabled: bool = False, **_: Any) -> None:
     """Gateway hook: poll when due, then run the opted-in repositories' automation (its merge step; review and work
