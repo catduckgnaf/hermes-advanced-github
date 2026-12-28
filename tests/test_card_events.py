@@ -269,6 +269,29 @@ def test_unposted_mixed_batch_returns_to_each_pr_queue(tmp_path):
     assert [event["pr"] for event in second["events"]] == ["a/b#2"]
 
 
+def test_poll_delivery_groups_linked_prs_per_card_and_does_not_repeat(tmp_path):
+    from types import SimpleNamespace
+    from advanced_github import service
+    book = core.Origins(tmp_path / "origins.db")
+    for number in (1, 2):
+        assert book.link("a/b", number, "t_12345678", "default", "coding")
+        assert book.capture_card_events(f"a/b#{number}", card_events.snapshot(pr(), [], [], []), "self", [], "coding")
+        assert book.capture_card_events(f"a/b#{number}", card_events.snapshot(pr(), [activity(number, state="APPROVED")], [], []), "self", [], "coding")
+    comments = []
+    kb = SimpleNamespace(get_task=lambda *_: SimpleNamespace(status="running"),
+                         list_comments=lambda *_: comments,
+                         add_comment=lambda _c, _id, author, body: comments.append(
+                             SimpleNamespace(author=author, body=body)))
+    class Connection:
+        def close(self):
+            pass
+    service.deliver_card_activity(book, "coding", kb, lambda **_: Connection())
+    service.deliver_card_activity(core.Origins(book.path), "coding", kb, lambda **_: Connection())
+    assert len(comments) == 1
+    assert "a/b#1" in comments[0].body and "a/b#2" in comments[0].body
+    assert "https://" not in comments[0].body
+
+
 def test_delivery_recovers_after_post_before_acknowledgement(tmp_path):
     from types import SimpleNamespace
     book = core.Origins(tmp_path / "origins.db")
