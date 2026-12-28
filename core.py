@@ -584,6 +584,45 @@ class Origins:
         except (sqlite3.Error, OSError, ValueError, TypeError):
             return None
 
+    def return_card_batch(self, board: str, card_id: str, profile: str, batch_id: str) -> bool:
+        """Return an unposted batch to its PR queues atomically, oldest events first.
+
+        Caller must hold the delivery lock and establish that the marker is absent.
+        Any missing or invalid queue leaves the complete batch intact.
+        """
+        try:
+            with closing(self._open()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT events FROM card_batch WHERE board=? AND card_id=? AND profile=? AND batch_id=?",
+                                 (board, card_id, profile, batch_id)).fetchone()
+                if not row:
+                    db.execute("ROLLBACK")
+                    return False
+                events = json.loads(row[0])
+                if not isinstance(events, list) or not events:
+                    raise ValueError("invalid batch")
+                grouped = {}
+                for event in events:
+                    if not isinstance(event, dict) or not isinstance(event.get("pr"), str):
+                        raise ValueError("invalid batch event")
+                    key = event["pr"]
+                    grouped.setdefault(key, []).append({k: v for k, v in event.items() if k != "pr"})
+                for key, pending in grouped.items():
+                    current = db.execute("SELECT reported FROM card_event WHERE key=?", (key,)).fetchone()
+                    if not current:
+                        raise ValueError("missing event queue")
+                    later = json.loads(current[0])
+                    if not isinstance(later, list):
+                        raise ValueError("invalid event queue")
+                    db.execute("UPDATE card_event SET reported=? WHERE key=?",
+                               (json.dumps(pending + later, sort_keys=True), key))
+                db.execute("DELETE FROM card_batch WHERE board=? AND card_id=? AND profile=? AND batch_id=?",
+                           (board, card_id, profile, batch_id))
+                db.execute("COMMIT")
+                return True
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+            return False
+
     def acknowledge_card_batch(self, board: str, card_id: str, profile: str, batch_id: str) -> bool:
         try:
             with closing(self._open()) as db:

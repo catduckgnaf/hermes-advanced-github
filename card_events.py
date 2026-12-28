@@ -205,7 +205,7 @@ def deliver_batch(origins: Any, kb: Any, conn: Any, board: str, card_id: str, pr
                    for comment in kb.list_comments(conn, card_id))
         if not seen:
             if closed:
-                return False
+                return origins.return_card_batch(board, card_id, profile, batch["id"])
             result = kb.add_comment(conn, card_id, "advanced-github", text)
             if result is False:
                 return False
