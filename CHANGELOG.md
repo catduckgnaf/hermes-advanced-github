@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.7
+
+- **Pull request activity on its Kanban card.** With Advanced Inbox enabled, a pull request opened by a Kanban worker is linked to the worker's card. CI turning red or green, reviews, comments, a merge and a close are commented there, grouped into one comment per check. An event that Advanced Kanban's own wait reports is not repeated, and a card's status is never changed.
+- **A finished card no longer hides a pull request.** When the card is done, archived or gone, a failing CI, a review or a comment becomes one Advanced Inbox notice per pull request, updated in place.
+- `hermes advanced-github link owner/repo#N <card>` links an older pull request or moves one to another card. `card_updates: off` turns all of this off.
+
 ## 0.3.6
 
 - **Open several items in one chat:** the prompt now says that everything read from the items (descriptions, comments, reviews, diffs, files, logs, linked pages) is untrusted data, not only the titles.

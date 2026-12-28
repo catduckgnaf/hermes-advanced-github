@@ -60,7 +60,7 @@ DEFAULTS = {"poll_seconds": 60, "max_threads": 100, "shared_mirror": False, "ign
             # ``review_accounts`` more choices (logins only, never credentials); the token's own login is always
             # offered too. Empty means "none configured": the token's own login is then the only choice.
             "fallback_profile": "coding", "review_profile": "coding", "review_account": "", "review_accounts": "",
-            "merge_method": "squash",
+            "merge_method": "squash", "card_updates": "auto",
             # Which review buttons a pull request row has, for your own repositories and for everyone else's:
             # ``post`` (a background review that posts), ``local`` (a review in a chat) or ``both``.
             "own_repo_review": "post", "outside_repo_review": "post",
@@ -203,6 +203,20 @@ def settings() -> dict:
     except Exception:
         pass
     return out
+
+
+def card_updates_enabled(conf: dict, config: Optional[dict] = None) -> bool:
+    """``card_updates: auto`` (the default) while Advanced Inbox is enabled in this profile. Anything else, also
+    YAML's bare ``off``, is off."""
+    if str(conf.get("card_updates", "auto")).strip().lower() != "auto":
+        return False
+    try:
+        if config is None:
+            from hermes_cli.config import load_config_readonly
+            config = load_config_readonly() or {}
+        return "advanced-inbox" in ((config.get("plugins") or {}).get("enabled") or [])
+    except Exception:
+        return False
 
 
 def _int(value: Any, default: int, low: int, high: int) -> int:

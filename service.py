@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any, Optional
 
-from . import auto, core, ledger, runs as runbook
+from . import auto, cards, core, ledger, runs as runbook
 
 log = logging.getLogger("advanced-github")
 
@@ -121,7 +121,7 @@ def comments(repo: str, number: int, thread: Optional[str] = None, mirror: Optio
             m.close()
 
 
-LABELS = {"poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
+LABELS = {"card_updates": "Kanban card updates", "poll_seconds": "Poll interval (seconds)", "max_threads": "Notifications kept",
           "shared_mirror": "Share one mirror across profiles", "ignored_repositories": "Ignored repositories",
           "read_cleanup_max_age_days": "Auto-clear read items older than (days, 0 = off)",
           "read_cleanup_max_items": "Auto-clear read items beyond count (0 = off)",
@@ -579,8 +579,13 @@ def record_origin(tool_name: Any = None, args: Any = None, result: Any = None, s
         made = core.pr_created_by(tool_name, args, result, status, error_type)
         if not made:
             return False
-        return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id,
-                                                  profile or core.profile_name())
+        profile = profile or core.profile_name()
+        try:
+            if core.card_updates_enabled(core.settings()):
+                cards.link_worker(made[0], made[1], profile)
+        except Exception as exc:
+            log.debug("advanced-github card not linked: %s", exc)
+        return (origins or core.Origins()).record(made[0], made[1], session_id, conversation_id, profile)
     except Exception as exc:
         log.debug("advanced-github origin not recorded: %s", exc)
         return False
@@ -599,13 +604,15 @@ def settings_view() -> dict:
             "fields": [{"key": k, "label": v, "value": conf.get(k)} for k, v in LABELS.items()]}
 
 
-def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None, **_: Any) -> None:
+def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None, cards_home: Any = None, **_: Any) -> None:
     """Gateway hook: poll when due, then run the opted-in repositories' automation (its merge step; review and work
     are queued for the page). ``mirror``, ``ledger`` and ``origins`` are built by the caller in the hook's profile
     scope, so a worker thread never reads another profile's config, token or files. Never raises."""
     try:
         refresh(mirror=mirror)
         if mirror is not None:
+            if cards_home is not None:  # on its own clock: an open page may have done this minute's poll already
+                cards.run(mirror, cards_home)
             auto_pass(mirror=mirror, ledger=ledger, origins=origins)
     except Exception as exc:
         log.debug("advanced-github poll failed: %s", exc)
