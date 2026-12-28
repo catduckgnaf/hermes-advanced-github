@@ -31,6 +31,13 @@ def test_detects_ci_review_comments_and_merge_without_repeating():
     assert card_events.changes(now, later, "self", [])[0]["state"] == "success"
 
 
+def test_review_snapshot_retains_submission_time_without_body():
+    review = {**activity(9, state="APPROVED"), "submitted_at": "2026-12-28T13:00:00Z"}
+    snap = card_events.snapshot(pr(), [review], [], [])
+    assert snap["activity"]["review:9"]["submitted_at"] == "2026-12-28T13:00:00Z"
+    assert "untrusted" not in str(snap)
+
+
 def test_closed_and_new_head_ci():
     before = card_events.snapshot(pr(), [], [], [])
     before["ci"] = "success"
