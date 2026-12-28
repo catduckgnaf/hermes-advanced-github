@@ -160,9 +160,9 @@ class Links:
 
 # --------------------------------------------------------------------------- reading a pull request
 
-def read_pr(mirror: Any, key: str, seen: Optional[dict] = None) -> dict:
-    """The pull request with its reviews and comments, read back in pages until one that was already seen, so a
-    burst or a long outage loses none. The first look (``seen`` is None) is only a baseline: one page."""
+def read_pr(mirror: Any, key: str, seen: Optional[dict] = None, linked_at: float = 0) -> dict:
+    """The pull request with its reviews and comments, read back in pages until one that was already seen or is
+    older than the link, so a burst or a long outage loses none."""
     repo, number = PR_RE.match(key).groups()
     owner, name = repo.split("/", 1)
 
@@ -174,11 +174,16 @@ def read_pr(mirror: Any, key: str, seen: Optional[dict] = None) -> dict:
         return node
 
     node = page()
-    known = set((seen or {}).get("ids") or [])
-    for kind in ("reviews", "comments") if seen else ():
+    known, since = set((seen or {}).get("ids") or []), seen["since"] if seen else linked_at
+
+    def reached(kind: str, item: Optional[dict]) -> bool:
+        at = _stamp((item or {}).get("submittedAt") or (item or {}).get("createdAt"))
+        return f"{kind}:{(item or {}).get('databaseId')}" in known or 0 < at < since
+
+    for kind in ("reviews", "comments"):
         part = node.get(kind) or {}
         items = list(part.get("nodes") or [])
-        while (not any(f"{kind}:{(i or {}).get('databaseId')}" in known for i in part.get("nodes") or [])
+        while (not any(reached(kind, i) for i in part.get("nodes") or [])
                and (part.get("pageInfo") or {}).get("hasPreviousPage")):
             part = page(**{kind: part["pageInfo"]["startCursor"]}).get(kind) or {}
             items = list(part.get("nodes") or []) + items
@@ -187,8 +192,8 @@ def read_pr(mirror: Any, key: str, seen: Optional[dict] = None) -> dict:
 
 
 def changes(seen: Optional[dict], node: dict, own: str, reviewers: list, linked_at: float = 0) -> tuple:
-    """``(new state, events)``. The first look at a pull request that was not just opened gives no events. Activity
-    by the token's own login is the workers' own, except a review by a configured reviewer."""
+    """``(new state, events)``. The first look at a pull request that was not just opened takes its CI and state as
+    the baseline and reports only reviews and comments made after it was linked. Activity by the token's own login is the workers' own, except a review by a configured reviewer."""
     head, state, now = node["headRefOid"], str(node.get("state") or "OPEN"), time.time()
     first, seen = seen is None, seen or {"ci": "", "state": state, "ids": [], "since": linked_at}
     since = seen["since"]  # older activity can surface when a newer comment is deleted; it is not news
@@ -224,7 +229,7 @@ def changes(seen: Optional[dict], node: dict, own: str, reviewers: list, linked_
             add(ident, "review", f"review by {login} ({text})", at, follow=True, login=login)
     if state in ("MERGED", "CLOSED") and seen["state"] != state:
         add(f"state:{state}:{int(now)}", "state", state.lower(), follow=False)
-    return out, [] if first else events
+    return out, [e for e in events if e["kind"] != "ci"] if first else events
 
 
 # --------------------------------------------------------------------------- Advanced Kanban's own waits
@@ -364,7 +369,7 @@ def run(mirror: Any, home: Path, links: Optional[Links] = None, kb: Any = None, 
                 links.tried(link["key"])
                 try:
                     before = json.loads(link["seen"]) if link["seen"] else None
-                    seen, events = changes(before, read_pr(mirror, link["key"], before), own,
+                    seen, events = changes(before, read_pr(mirror, link["key"], before, link["linked_at"]), own,
                                            core.review_logins(mirror.conf), link["linked_at"])
                     links.saw(link["key"], seen, events)
                 except Exception as exc:

@@ -140,6 +140,28 @@ def test_activity_beyond_one_page_is_read_back_to_what_was_seen(world):
     assert len(world.look()) == 2 and asked == [500]
 
 
+def test_a_burst_between_linking_and_the_first_look_is_not_lost(world):
+    before = [comment(n, at="1970-01-01T00:00:05Z") for n in range(1, 301)]
+    everything = before + [comment(n) for n in range(301, 451)]
+    world.links.link("catduck/app", 8, CARD)
+    asked = []
+
+    def pages(query, variables):
+        if variables["p"] != 8:
+            return {"repository": {"pullRequest": pr()}}
+        end = int(variables.get("comments") or len(everything))
+        asked.append(end)
+        node = pr(ci="FAILURE")
+        node["comments"] = {"nodes": everything[max(end - 100, 0):end],
+                            "pageInfo": {"hasPreviousPage": end > 100, "startCursor": str(end - 100)}}
+        return {"repository": {"pullRequest": node}}
+
+    world.mirror._graphql = pages
+    said = world.look()
+    assert asked == [450, 350] and f"and {150 - cards.MAX_LINES} more" in said[0] and "CI failed" not in said[0]
+    assert world.look() == said
+
+
 def test_an_older_comment_that_surfaces_after_a_deletion_is_not_news(world):
     world.links.link("catduck/app", 8, CARD)
     world.links.settle(KEY, set())
@@ -151,7 +173,7 @@ def test_an_older_comment_that_surfaces_after_a_deletion_is_not_news(world):
 
 def test_linking_an_older_pull_request_starts_from_a_baseline(world):
     world.links.link("catduck/app", 8, CARD)
-    old = pr(ci="FAILURE", reviews=[review(1)])
+    old = pr(ci="FAILURE", reviews=[review(1, at="1970-01-01T00:00:05Z")])
     world.look(old)
     assert len(world.board.comments) == 1 and "#8" not in world.board.comments[0].body
     assert "#8 @aaaaaaa: comment by visitor" in world.look({**old, "comments": {"nodes": [comment(5)]}})[-1]
