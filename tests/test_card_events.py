@@ -234,6 +234,22 @@ def test_delivery_acknowledges_post_if_card_finishes_before_retry(tmp_path):
     assert book.link("a/b", 1, "t_87654321", "default", "coding")
 
 
+def test_unposted_batch_on_done_card_can_be_relinked_without_losing_events(tmp_path):
+    from types import SimpleNamespace
+    book = core.Origins(tmp_path / "origins.db")
+    assert book.link("a/b", 1, "t_12345678", "default", "coding")
+    assert book.capture_card_events("a/b#1", card_events.snapshot(pr(), [], [], []), "self", [], "coding")
+    assert book.capture_card_events("a/b#1", card_events.snapshot(pr(), [activity(1, state="APPROVED")], [], []), "self", [], "coding")
+    assert book.freeze_card_batch("default", "t_12345678", "coding")
+    kb = SimpleNamespace(get_task=lambda *_: SimpleNamespace(status="done"),
+                         list_comments=lambda *_: [],
+                         add_comment=lambda *_: pytest.fail("must not comment on a done card"))
+    assert card_events.deliver_batch(book, kb, None, "default", "t_12345678", "coding")
+    assert book.link("a/b", 1, "t_87654321", "default", "coding")
+    batch = book.freeze_card_batch("default", "t_87654321", "coding")
+    assert [event["kind"] for event in batch["events"]] == ["review"]
+
+
 def test_delivery_recovers_after_post_before_acknowledgement(tmp_path):
     from types import SimpleNamespace
     book = core.Origins(tmp_path / "origins.db")
