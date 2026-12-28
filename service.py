@@ -612,13 +612,41 @@ def settings_view() -> dict:
             "fields": [{"key": k, "label": v, "value": conf.get(k)} for k, v in LABELS.items()]}
 
 
-def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None, **_: Any) -> None:
+def capture_card_activity(mirror: core.Mirror, origins: core.Origins, profile: str) -> None:
+    """Snapshot linked PRs under a process lock; a partial GitHub read changes nothing."""
+    import fcntl
+    from . import card_events
+    try:
+        origins.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(origins.path.parent / "card-events.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            login = mirror.meta("login")
+            if not core.LOGIN_RE.fullmatch(login or ""):
+                return
+            for key, _card, _board in origins.linked_cards(profile):
+                try:
+                    repo, number = key.rsplit("#", 1)
+                    current = card_events.fetch_snapshot(mirror, repo, int(number))
+                    origins.capture_card_events(key, current, login, core.review_logins(mirror.conf), profile)
+                except Exception as exc:
+                    log.debug("advanced-github card activity not captured: %s", exc)
+    except Exception as exc:
+        log.debug("advanced-github card capture unavailable: %s", exc)
+
+
+def tick(mirror: Optional[core.Mirror] = None, ledger: Any = None, origins: Any = None,
+         card_profile: str = "", card_enabled: bool = False, **_: Any) -> None:
     """Gateway hook: poll when due, then run the opted-in repositories' automation (its merge step; review and work
     are queued for the page). ``mirror``, ``ledger`` and ``origins`` are built by the caller in the hook's profile
     scope, so a worker thread never reads another profile's config, token or files. Never raises."""
     try:
-        refresh(mirror=mirror)
+        polled = refresh(mirror=mirror)
         if mirror is not None:
+            if card_enabled and origins is not None and polled.get("ok") and polled.get("result") != "skipped":
+                capture_card_activity(mirror, origins, card_profile)
             auto_pass(mirror=mirror, ledger=ledger, origins=origins)
     except Exception as exc:
         log.debug("advanced-github poll failed: %s", exc)

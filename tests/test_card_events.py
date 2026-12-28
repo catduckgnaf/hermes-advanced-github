@@ -65,7 +65,10 @@ def test_capture_baselines_and_persists_events_across_restarts(tmp_path):
     after = card_events.snapshot(pr(), [activity(4, state="APPROVED")], [], [])
     assert not book.capture_card_events("a/b#1", before, "self", [])
     assert book.link("a/b", 1, "t_12345678", "default", "coding")
-    assert book.capture_card_events("a/b#1", before, "self", [])
+    assert book.linked_cards("work") == []
+    assert book.linked_cards("coding") == [("a/b#1", "t_12345678", "default")]
+    assert not book.capture_card_events("a/b#1", before, "self", [], "work")
+    assert book.capture_card_events("a/b#1", before, "self", [], "coding")
     assert core.Origins(path).capture_card_events("a/b#1", after, "self", [])
     assert core.Origins(path).capture_card_events("a/b#1", after, "self", [])
     with sqlite3.connect(path) as db:

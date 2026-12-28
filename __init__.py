@@ -40,7 +40,8 @@ def _on_tick(dry_run: bool = False, **_: Any) -> None:
         return
     kept = Path(where) / "origins.db"  # as core.origins_path(), from the values resolved above
     threading.Thread(target=service.tick, name="advanced-github", daemon=True, kwargs={
-        "mirror": mirror, "ledger": auto.Ledger(kept), "origins": core.Origins(kept)}).start()
+        "mirror": mirror, "ledger": auto.Ledger(kept), "origins": core.Origins(kept),
+        "card_profile": core.profile_name(), "card_enabled": core.card_updates_enabled(conf)}).start()
 
 
 def _cli_setup(parser: Any) -> None:

@@ -483,7 +483,19 @@ class Origins:
         except (sqlite3.Error, OSError, TypeError):
             return False
 
-    def capture_card_events(self, key: str, snapshot: dict, login: str, reviewers: list[str]) -> bool:
+    def linked_cards(self, profile: str) -> list[tuple[str, str, str]]:
+        """Return only links owned by the profile currently doing the polling."""
+        if not PROFILE_RE.fullmatch(profile or ""):
+            return []
+        try:
+            with closing(self._open()) as db:
+                return db.execute("SELECT key, card_id, board FROM origin WHERE card_profile=? AND card_id != ''",
+                                  (profile,)).fetchall()
+        except (sqlite3.Error, OSError):
+            return []
+
+    def capture_card_events(self, key: str, snapshot: dict, login: str, reviewers: list[str],
+                            profile: str = "") -> bool:
         """Atomically advance a linked PR snapshot and retain detected events for delivery.
 
         Serializing the comparison with the write prevents two pollers from recording
@@ -493,8 +505,8 @@ class Origins:
         try:
             with closing(self._open()) as db:
                 db.execute("BEGIN IMMEDIATE")
-                linked = db.execute("SELECT card_id FROM origin WHERE key=? AND card_id != ''", (key,)).fetchone()
-                if not linked:
+                linked = db.execute("SELECT card_profile FROM origin WHERE key=? AND card_id != ''", (key,)).fetchone()
+                if not linked or (profile and linked[0] != profile):
                     db.execute("ROLLBACK")
                     return False
                 row = db.execute("SELECT snapshot, reported FROM card_event WHERE key=?", (key,)).fetchone()
