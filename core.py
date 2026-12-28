@@ -514,7 +514,9 @@ class Origins:
                 row = db.execute("SELECT snapshot, reported FROM card_event WHERE key=?", (key,)).fetchone()
                 previous = json.loads(row[0]) if row else None
                 pending = json.loads(row[1]) if row else []
-                pending.extend(card_events.changes(previous, snapshot, login, reviewers))
+                observed_at = time.time()
+                pending.extend({**event, "observed_at": observed_at}
+                               for event in card_events.changes(previous, snapshot, login, reviewers))
                 db.execute("INSERT OR REPLACE INTO card_event(key,snapshot,reported) VALUES(?,?,?)",
                            (key, json.dumps(snapshot, sort_keys=True), json.dumps(pending, sort_keys=True)))
                 db.execute("COMMIT")

@@ -116,6 +116,11 @@ def overlaps_wait(event: dict, wait: dict, board: str, card_id: str) -> bool:
     """
     if wait.get("board") != board or wait.get("task_id") != card_id:
         return False
+    observed, created = event.get("observed_at"), wait.get("created")
+    if not isinstance(observed, (int, float)) or not isinstance(created, (int, float)) or observed < created:
+        return False
+    # Observation is only an upper bound on occurrence; callers must also handle
+    # the wait lifecycle and prove that the wait reports the particular event.
     repo, separator, number = str(event.get("pr") or "").rpartition("#")
     if not separator or not number.isdigit() or str(wait.get("repo") or "").casefold() != repo.casefold():
         return False

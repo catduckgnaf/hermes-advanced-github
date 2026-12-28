@@ -116,9 +116,9 @@ def test_batch_freeze_is_durable_and_keeps_later_events(tmp_path):
 
 
 def test_wait_overlap_matches_only_the_covered_event():
-    event = {"pr": "a/b#1", "head": "a" * 40, "kind": "ci"}
+    event = {"pr": "a/b#1", "head": "a" * 40, "kind": "ci", "observed_at": 100.0}
     wait = {"task_id": "t_12345678", "board": "default", "repo": "a/b",
-            "kind": "ci", "sha": "a" * 7}
+            "kind": "ci", "sha": "a" * 7, "created": 99.0}
     match = lambda e, w: card_events.overlaps_wait(e, w, "default", "t_12345678")
     assert match(event, wait)
     assert not match(event, {**wait, "sha": "b" * 7})
