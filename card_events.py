@@ -138,7 +138,16 @@ def overlaps_wait(event: dict, wait: dict, board: str, card_id: str) -> bool:
     if pr is None:
         return False
     if kind == "review":
-        return event.get("kind") in ("review", "merged", "closed")
+        if event.get("kind") != "review":
+            return event.get("kind") in ("merged", "closed")
+        # A review observed after registration may still have been submitted
+        # before the wait. Missing or invalid submission times are not evidence.
+        from datetime import datetime, timezone
+        try:
+            submitted = datetime.strptime(event.get("submitted_at", ""), "%Y-%m-%dT%H:%M:%SZ")
+            return submitted.replace(tzinfo=timezone.utc).timestamp() > created
+        except (ValueError, TypeError, OverflowError):
+            return False
     return kind == "merged" and event.get("kind") in ("merged", "closed")
 
 

@@ -132,7 +132,9 @@ def test_wait_overlap_matches_only_the_covered_event():
     assert not match(event, {**wait, "pr": 2})
     assert not match(event, {**wait, "board": "other"})
     review_wait = {**wait, "kind": "review", "pr": 1}
-    assert match({**event, "kind": "review"}, review_wait)
+    assert match({**event, "kind": "review", "submitted_at": "1970-01-01T00:01:40Z"}, review_wait)
+    assert not match({**event, "kind": "review", "submitted_at": "1970-01-01T00:01:38Z"}, review_wait)
+    assert not match({**event, "kind": "review"}, review_wait)
     assert match({**event, "kind": "closed"}, review_wait)
     assert not match({**event, "kind": "conversation comment"}, review_wait)
     assert not match({**event, "kind": "review"}, {**review_wait, "pr": None})
@@ -144,7 +146,8 @@ def test_wait_does_not_cover_activity_observed_before_registration(tmp_path, mon
     book = core.Origins(tmp_path / "origins.db")
     assert book.link("a/b", 1, "t_12345678", "default", "coding")
     before = card_events.snapshot(pr(), [], [], [])
-    after = card_events.snapshot(pr(), [activity(1, state="APPROVED")], [], [])
+    after = card_events.snapshot(pr(), [{**activity(1, state="APPROVED"),
+                                         "submitted_at": "1970-01-01T00:01:40Z"}], [], [])
     monkeypatch.setattr(core.time, "time", lambda: 100.0)
     assert book.capture_card_events("a/b#1", before, "self", [], "coding")
     assert book.capture_card_events("a/b#1", after, "self", [], "coding")
