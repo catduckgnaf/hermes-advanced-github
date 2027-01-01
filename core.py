@@ -46,6 +46,7 @@ PREVIEW_REVIEW_LIMIT = 10  # review summaries inspected for a non-empty latest p
 PREVIEW_THREAD_LIMIT = 10  # review threads in the shared batched PR query
 PREVIEW_BODY_CHARS = 400  # stored per preview; the page shows 280 and needs to know when it cut
 DETAIL_COMMENT_LIMIT = 5  # comments returned for one expanded row
+REPLY_MAX_CHARS = 65_536  # GitHub's own limit for a comment body
 SCHEMA_VERSION = "6"
 THREAD_RE = re.compile(r"^\d{1,20}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -161,6 +162,10 @@ Fetch = Callable[[str, str, dict, Optional[bytes]], tuple[int, dict, bytes]]
 
 class GitHubError(Exception):
     pass
+
+
+class GitHubUnconfirmed(GitHubError):
+    """No clear answer (network failure or a 5xx), so a write may or may not have gone through."""
 
 
 class GitHubTooLarge(GitHubError):
@@ -446,6 +451,14 @@ class Origins:
         except (sqlite3.Error, OSError):
             return True
 
+    def release(self, key: str) -> None:
+        """Forget a claim whose request was refused, so it can be tried again at once."""
+        try:
+            with closing(self._open()) as db:
+                db.execute("DELETE FROM dispatch WHERE key=?", (key,))
+        except (sqlite3.Error, OSError):
+            pass
+
 
 # --------------------------------------------------------------------------- GitHub
 
@@ -504,7 +517,7 @@ def http_fetch(method: str, url: str, headers: dict, body: Optional[bytes] = Non
     except GitHubError:
         raise
     except (urllib.error.URLError, OSError) as exc:
-        raise GitHubError(f"GitHub unreachable: {exc}")
+        raise GitHubUnconfirmed(f"GitHub unreachable: {exc}")
 
 
 def html_url(subject: dict, repo: dict) -> str:
@@ -646,6 +659,13 @@ def complete_review_threads(node: dict, fetch_page) -> dict:
         cursor = page_info.get("endCursor")
     node["reviewThreads"] = {"nodes": threads}
     return node
+
+
+def comment_item(kind: str, item: dict) -> dict:
+    """One comment as the page shows it. ``id`` is set only for an inline comment, which has a thread to reply in."""
+    return {"kind": kind, "body": str(item.get("body") or ""), "created_at": item.get("created_at") or item.get("submitted_at"),
+            "author": ((item.get("user") or {}).get("login") or "Unknown"), "url": item.get("html_url") or "",
+            "path": item.get("path") or "", "id": item.get("id") if kind == "inline" else None}
 
 
 def comment_key_of(api_url: str) -> str:
@@ -798,7 +818,8 @@ class Mirror:
             raise GitHubTooLarge(f"GitHub POST /graphql: {status}")
         if status >= 400:
             msg = (parsed or {}).get("message") if isinstance(parsed, dict) else ""
-            raise GitHubError(f"GitHub {method} {path.split('?')[0]}: {status} {msg or ''}".strip())
+            raise (GitHubUnconfirmed if status >= 500 else GitHubError)(
+                f"GitHub {method} {path.split('?')[0]}: {status} {msg or ''}".strip())
         return status, rh, parsed
 
     def _graphql(self, query: str, variables: dict) -> dict:
@@ -1363,8 +1384,14 @@ class Mirror:
         self.db.execute("UPDATE pr SET state='merged' WHERE key=?", (f"{repo}#{int(number)}",))
         return {"ok": True, "message": "Merged."}
 
-    def comment_details(self, repo: str, number: int, thread_id: Optional[str] = None) -> list[dict]:
-        """Read comments only for a PR known to this mirror or a known notification's exact PR subject."""
+    def token_login(self) -> str:
+        """The login of the token in use; asked from GitHub when the stored one may belong to another token."""
+        if self.meta("login") and self.meta("login_for") == credential_mark("github", self.env_token or ""):
+            return self.meta("login")
+        return str((self._call("GET", "/user")[2] or {}).get("login") or "")
+
+    def _comment_subject(self, repo: str, number: int, thread_id: Optional[str]) -> bool:
+        """Accept only a PR known to this mirror or a known notification's exact subject. True for an issue."""
         if not REPO_RE.fullmatch(repo or "") or not isinstance(number, int) or not 1 <= number <= 10_000_000:
             raise GitHubError("Unknown pull request.")
         known = self.pr_row(repo, number) is not None
@@ -1379,6 +1406,38 @@ class Mirror:
             issue_only = bool(known and issue_match and not match)
         if not known:
             raise GitHubError("Unknown pull request or issue.")
+        return issue_only
+
+    def reply(self, repo: str, number: int, body: str, comment_id: Optional[int] = None,
+              thread_id: Optional[str] = None) -> dict:
+        """Post the user's text once: in the review thread of inline comment ``comment_id``, else as a new comment in
+        the conversation (GitHub has no threads there). Never retried here. ``GitHubUnconfirmed`` comes only from
+        the write itself."""
+        issue_only = self._comment_subject(repo, number, thread_id)
+        kind, endpoint = "conversation", f"/repos/{repo}/issues/{number}/comments"
+        if comment_id is not None:
+            if issue_only:
+                raise GitHubError("An issue has no inline comments.")
+            try:
+                _, _, found = self._call("GET", f"/repos/{repo}/pulls/comments/{int(comment_id)}")
+            except GitHubUnconfirmed as exc:
+                raise GitHubError(str(exc))  # only a read failed: nothing was posted
+            found = found if isinstance(found, dict) else {}
+            if str(found.get("pull_request_url") or "").lower() != f"{API}/repos/{repo}/pulls/{number}".lower():
+                raise GitHubError("That comment is not on this pull request.")
+            # GitHub accepts a reply only to the comment that started the thread.
+            root = int(found.get("in_reply_to_id") or comment_id)
+            kind, endpoint = "inline", f"/repos/{repo}/pulls/{number}/comments/{root}/replies"
+        status, _, out = self._call("POST", endpoint, body={"body": body})
+        if 300 <= status < 400:  # a renamed repository; a write is not followed there
+            raise GitHubError("GitHub says this repository moved. Nothing was posted.")
+        if not (isinstance(out, dict) and out.get("id")):
+            raise GitHubUnconfirmed("GitHub did not return the new comment.")
+        return comment_item(kind, out)
+
+    def comment_details(self, repo: str, number: int, thread_id: Optional[str] = None) -> list[dict]:
+        """Recent comments of a pull request or issue this mirror knows, newest first."""
+        issue_only = self._comment_subject(repo, number, thread_id)
         endpoints = [(f"/repos/{repo}/issues/{number}/comments", "conversation")]
         if not issue_only:
             endpoints.extend([(f"/repos/{repo}/pulls/{number}/reviews", "review"),
@@ -1395,13 +1454,10 @@ class Mirror:
             while page >= 1 and found < DETAIL_COMMENT_LIMIT:
                 rows = first if page == 1 else self._call("GET", f"{endpoint}?per_page=100&page={page}")[2]
                 for item in rows if isinstance(rows, list) else []:
-                    body = str(item.get("body") or "")
-                    if not body.strip():
+                    if not str(item.get("body") or "").strip():
                         continue
                     found += 1
-                    out.append({"kind": kind, "body": body, "created_at": item.get("created_at") or item.get("submitted_at"),
-                                "author": ((item.get("user") or {}).get("login") or "Unknown"), "url": item.get("html_url") or "",
-                                "path": item.get("path") or ""})
+                    out.append(comment_item(kind, item))
                 page -= 1
         out.sort(key=lambda c: _ts(c.get("created_at")) or 0, reverse=True)
         return out[:DETAIL_COMMENT_LIMIT]

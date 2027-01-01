@@ -113,8 +113,45 @@ def comments(repo: str, number: int, thread: Optional[str] = None, mirror: Optio
     m = mirror or core.Mirror()
     try:
         try:
-            return {"ok": True, "comments": m.comment_details(repo, number, thread)}
+            return {"ok": True, "comments": m.comment_details(repo, number, thread), "login": m.token_login()}
         except core.GitHubError as exc:
+            return {"ok": False, "message": str(exc)}
+    finally:
+        if own:
+            m.close()
+
+
+def reply(repo: str, number: int, body: Any, login: str, comment: Optional[int] = None, thread: Optional[str] = None,
+          mirror: Optional[core.Mirror] = None, origins: Optional[core.Origins] = None) -> dict:
+    """Post the text the user typed under an expanded comment, as this profile's own login, which must be the
+    ``login`` the Post button named. Only that button calls this. Never changes notification read state."""
+    if not isinstance(body, str) or not body.strip():
+        return {"ok": False, "message": "Write a reply first."}
+    if len(body) > core.REPLY_MAX_CHARS:
+        return {"ok": False, "message": f"GitHub accepts at most {core.REPLY_MAX_CHARS:,} characters."}
+    own = mirror is None
+    m = mirror or core.Mirror()
+    try:
+        try:
+            actual = m.token_login()
+        except core.GitHubError as exc:
+            return {"ok": False, "message": str(exc)}
+        if not actual or actual != login:
+            return {"ok": False, "login": actual,
+                    "message": f"Not posted: this profile now posts as {actual or 'an unknown account'}, not "
+                               f"{login or 'the account shown'}. Check the name on the button before you post again."}
+        book = origins or core.Origins()
+        # A one-way mark of the text, so a repeated request is refused and another reply is not.
+        key = f"reply:{repo}#{number}:{comment or ''}:{core.credential_mark(body)}"
+        if not book.claim(key):
+            return {"ok": False, "message": "The same reply was sent a moment ago."}
+        try:
+            return {"ok": True, "comment": m.reply(repo, number, body, comment, thread)}
+        except core.GitHubUnconfirmed as exc:
+            return {"ok": False, "message": f"GitHub did not confirm the reply, so it may be posted. Check GitHub before "
+                                            f"you post it again. ({exc})"}
+        except core.GitHubError as exc:
+            book.release(key)
             return {"ok": False, "message": str(exc)}
     finally:
         if own:

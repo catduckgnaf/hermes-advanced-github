@@ -69,6 +69,22 @@ def comments(repo: str, number: int, thread: Optional[str] = None) -> dict:
     return _service().comments(repo, number, thread)
 
 
+class ReplyReq(BaseModel):
+    repo: str = Field(min_length=3, max_length=140)
+    number: int = Field(ge=1, le=10_000_000)
+    body: str = Field(min_length=1, max_length=65_536)
+    login: str = Field(max_length=64)
+    comment: Optional[int] = Field(default=None, ge=1)
+    thread: Optional[str] = Field(default=None, max_length=24)
+
+
+# User invoked only: the page's Post button sends the text typed there.
+
+@router.post("/reply")
+def reply(body: ReplyReq) -> dict:
+    return _service().reply(body.repo, body.number, body.body, body.login, body.comment, body.thread)
+
+
 @router.post("/act")
 def act(body: Act) -> dict:
     return _service().act(body.thread, body.action)
