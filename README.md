@@ -38,7 +38,7 @@ Update the agent half with `hermes plugins update advanced-github` and restart t
 
 ## How you use it
 
-**Inbox.** Unread and All, then All, Comments, Issues, PRs CI failing, PRs CI green and PRs waiting. Filter to one repository; the choice is remembered on this computer. Open, Mark read, Done and Unsubscribe change the inbox on github.com. Pop-ups default to Important, and they stay quiet while Advanced Inbox is on. [The inbox](docs/01-inbox.md).
+**Inbox.** Unread and All, then All, Comments, Issues, PRs CI failing, PRs CI green and PRs waiting. Filter to one repository; the choice is remembered on this computer. Open, Mark read, Done and Unsubscribe change the inbox on github.com. Pop-ups default to Important. Auto hides them while Advanced Inbox is on, unless the app cannot say whether it is on; then they still show. [The inbox](docs/01-inbox.md#pop-ups).
 
 **Pull requests.** PRs waiting is three lists: yours that still need a maintainer's review, open pull requests other people opened in your repositories, and reviews asked of you. Hide is local. It does not close, mute or change anything on GitHub or Gitea. [The inbox](docs/01-inbox.md#pull-requests-waiting).
 
@@ -52,7 +52,7 @@ On the page: **Settings** (Back, Save, Cancel) holds the pop-ups and the two rev
 
 | What | Default |
 | --- | --- |
-| Pop-ups | Important. Off, or everything, are the other choices. Auto hides them while Advanced Inbox is on in this app. |
+| Pop-ups | Important. Off, or everything, are the other choices. Auto hides them while Advanced Inbox is on, unless the app cannot say so. |
 | Review on your repositories (`own_repo_review`) | `post` (background review that posts). `local` or `both`. |
 | Review on other repositories (`outside_repo_review`) | `post`. On a repository you do not own, the posting button asks you to confirm, and **Review locally** is listed first when both are on. |
 | Who reviews (`review_account`, `review_profile`) | Empty uses this profile's own login. Reviews go to the `coding` profile unless you name another. |
