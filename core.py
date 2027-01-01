@@ -1218,13 +1218,16 @@ class Mirror:
             previous = {r["id"]: dict(r) for r in self.db.execute("SELECT id, type, unread, updated_at, last_read_at, comment_preview, comment_preview_updated_at FROM thread WHERE source=?", (source,))}
             self.db.execute("DELETE FROM thread WHERE source=?", (source,))
             if source == "Gitea":
-                # Gitea has no Done: an item marked Done here is left out until it changes there, and its
-                # record goes once Gitea no longer lists the item.
+                # Gitea has no Done: an item marked Done here is left out until there is news, and its record
+                # goes then or once Gitea no longer lists the item. Marking a notification read moves its
+                # ``updated_at`` on Gitea, so a new time is news only while the item is unread (a run always is).
                 gone = {r["id"]: r["updated_at"] for r in self.db.execute("SELECT id, updated_at FROM dismissed")}
                 listed = {row.get("id") for row in rows}
-                for stale in [i for i in gone if i not in listed]:
+                news = {row["id"] for row in rows if row.get("id") in gone and row.get("unread")
+                        and gone[row["id"]] != row.get("updated_at")}
+                for stale in [i for i in gone if i not in listed or i in news]:
                     self.db.execute("DELETE FROM dismissed WHERE id=?", (stale,))
-                rows = [row for row in rows if row.get("id") not in gone or gone[row["id"]] != row.get("updated_at")]
+                rows = [row for row in rows if row.get("id") not in gone or row["id"] in news]
             for row in rows:
                 old = previous.get(row.get("id"))
                 if old and old.get("updated_at") == row.get("updated_at"):

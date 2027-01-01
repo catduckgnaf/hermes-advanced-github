@@ -257,7 +257,7 @@ function Thread({ ctx, t, act, busy, review, runs, multi, changeVisibility, visi
       t.pr && VisibilityButton({ pr: t.pr, change: changeVisibility, busy: visibilityBusy }),
       t.unread && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => send('read'), children: 'Mark read' }),
       jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy,
-        title: t.source === 'Gitea' ? 'Remove it from this inbox until it changes (Gitea has no Done; a notification is marked read there)'
+        title: t.source === 'Gitea' ? 'Remove it from this inbox until there is something new (Gitea has no Done; a notification is marked read there)'
           : 'Remove it from your GitHub inbox',
         onClick: () => send('done'), children: 'Done' }),
       t.source === 'GitHub' && jsx(Button, { size: 'sm', variant: 'ghost', disabled: busy, title: 'Stop notifications for this thread and mark it done',
@@ -1116,7 +1116,7 @@ function GitHubPage({ ctx }) {
   const foot = data && jsx('div', { className: 'agh-foot', children:
     `GitHub has no webhook for notifications, so the gateway checks every ${data.interval}s or so. ` +
     'Read, Done and Unsubscribe change your inbox on github.com too.' +
-    (accounts.length > 1 ? ' On Gitea, Mark read marks the notification read there; Done also hides it here until it changes, and Actions runs are read and done in this inbox only.' : '') })
+    (accounts.length > 1 ? ' On Gitea, Mark read marks the notification read there; Done also hides it here until there is something new, and Actions runs are read and done in this inbox only.' : '') })
   // Settings is its own screen with Save and Cancel; the main page above keeps its state while it is open.
   if (screen === 'settings') {
     return jsx('div', { className: 'agh', children: jsx('div', { className: 'agh-inner', children:

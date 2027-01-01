@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- **Done on a Gitea notification now lasts.** Done marks the notification read on Gitea, which also moves its time there, and the next check took that for a change and listed it again. A notification marked Done now returns only when it is unread again. An Actions run still returns when it finishes again.
+
 ## 0.3.8
 
 - **Reply to a comment without opening a browser.** Expand comments on a GitHub issue or pull request, choose **Reply**, type and choose **Post as `<login>`**. A reply to an inline review comment goes into its review thread; any other reply is a new comment in the conversation, started with the author's @name, since GitHub has no threads there.

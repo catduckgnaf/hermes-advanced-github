@@ -253,7 +253,32 @@ def test_done_removes_a_gitea_item_until_it_changes(tmp_path, monkeypatch):
         assert [t["id"] for t in mirror.threads("all") if t["source"] == "Gitea"] == ["gitea:r:12"]
         del rows[1]  # Gitea no longer lists the notification: its record goes too
         mirror.poll(force=True)
-        assert [r["id"] for r in mirror.db.execute("SELECT id FROM dismissed")] == ["gitea:r:12"]
+        assert [r["id"] for r in mirror.db.execute("SELECT id FROM dismissed")] == []
+    finally:
+        mirror.close()
+
+
+def test_done_survives_gitea_restamping_the_notification_it_marked_read(tmp_path, monkeypatch):
+    """Marking a notification read moves its ``updated_at`` on Gitea; only an unread one is news."""
+    rows = _gitea_rows()
+    note = next(r for r in rows if r["id"] == "gitea:n:13")
+    mirror = _gitea_mirror(tmp_path, monkeypatch, rows)
+    def shown():
+        mirror.poll(force=True)
+        return "gitea:n:13" in {t["id"] for t in mirror.threads("all")}
+    try:
+        assert shown()
+        monkeypatch.setattr(adapter, "mark_read", lambda *_a: note.update(unread=0, updated_at=note["updated_at"] + 1340))
+        before = dict(note)
+        assert mirror.act("gitea:n:13", "done")["ok"]
+        assert not shown() and not shown()
+        after = dict(note)
+        note.update(before)  # a poll that had asked Gitea just before Done was pressed
+        assert not shown()
+        note.update(after, unread=1, updated_at=after["updated_at"] + 60)  # someone commented
+        assert shown()
+        note.update(unread=0, updated_at=note["updated_at"] + 5)  # then read, not done: it stays listed
+        assert shown()
     finally:
         mirror.close()
 
