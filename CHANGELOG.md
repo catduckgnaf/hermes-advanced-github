@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.8
+
+- **Reply to a comment without opening a browser.** Expand comments on a GitHub issue or pull request, choose **Reply**, type and choose **Post as `<login>`**. A reply to an inline review comment goes into its review thread; any other reply is a new comment in the conversation, started with the author's @name, since GitHub has no threads there.
+- The reply is posted as the login of this profile's `GITHUB_TOKEN`, and refused when that is no longer the login on the button. What you typed is kept while the page refreshes and when GitHub refuses it. Without a clear answer from GitHub the page says the reply may be posted and does not send it again.
+
 ## 0.3.7
 
 - **Pull request activity on its Kanban card.** With Advanced Inbox enabled, a pull request opened by a Kanban worker is linked to the worker's card. CI turning red or green, reviews, comments, a merge and a close are commented there, grouped into one comment per check. An event that Advanced Kanban's own wait reports is not repeated, and a card's status is never changed.

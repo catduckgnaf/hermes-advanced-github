@@ -116,6 +116,35 @@ await toggle(); answer = { ok: true, comments: [{ kind: 'review', author: 'revie
 await toggle(); out.panelOpen = { preview: count(panel(), 'agh-comment-preview'), body: count(panel(), 'agh-comment-body'),
   cut: String(find(panel(), n => n.props?.className === 'agh-comment-body')[0]?.props.children).endsWith(' [cut]'), loads }
 await toggle(); await toggle(); out.panelLoadsAfterReopen = loads
+
+// ---- replying: the draft outlives the row, errors keep it, and only Post sends -------------------------------
+const posts = []
+let reply = { ok: false, message: 'GitHub said 403' }
+const rctx = mkctx({ rest: (path, opts) => {
+  if (!opts) return Promise.resolve({ ok: true, login: 'catduck', comments: [
+    { kind: 'inline', id: 55, author: 'reviewer-a', body: 'nit', url: 'u1' }, { kind: 'conversation', id: null, author: 'reviewer-b', body: 'hi', url: 'u2' }] })
+  posts.push([path, opts.method, opts.body]); return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply) } })
+const rpanel = () => { ci = 0; return __t.CommentPanel({ ctx: rctx, repo: 'sample/app', number: 8, thread: '12' }) }
+const box = () => find(rpanel(), n => n.type === __t.ReplyBox)[0]?.props
+const replies = () => find(rpanel(), n => n.type === __t.Button && n.props.children === 'Reply')
+const postButton = () => find(__t.ReplyBox(box()), n => n.type === __t.Button)[0].props
+const remount = () => { cs.length = 0 }
+remount()
+await find(rpanel(), n => 'aria-expanded' in (n.props || {}))[0].props.onClick()
+const r = out.reply = { buttons: replies().length }
+replies()[1].props.onClick()
+r.conversation = { text: box().draft.text, label: postButton().children, disabled: postButton().disabled, otherButtons: replies().length }
+box().cancel(); r.cancelled = box() === undefined
+replies()[0].props.onClick(); r.inlineStart = box().draft.text
+box().change('Fixed.'); remount(); r.afterRemount = box().draft.text
+await box().post(); r.refused = { text: box().draft.text, error: box().draft.error }
+reply = { ok: false, login: 'other', message: 'Not posted' }; await box().post(); r.relabelled = postButton().children
+reply = { ok: false, login: 'catduck', message: 'Not posted' }; await box().post(); posts.splice(1)
+reply = new Error('offline'); await box().post(); r.lost = { text: box().draft.text, error: box().draft.error }
+reply = { ok: true, comment: { kind: 'inline', id: 56, author: 'catduck', body: 'Fixed.', url: 'u3' } }
+const twice = [box().post(), box().post()]; await Promise.all(twice)
+r.done = { open: box() !== undefined, first: find(rpanel(), n => n.props?.className === 'agh-comment-body')[0].props.children }
+r.posts = posts
 console.log(JSON.stringify(out))
 """
 
@@ -147,7 +176,7 @@ def _run(tmp_path):
     source = (SRC.replace("'@hermes/plugin-sdk'", "'./sdk.mjs'").replace("from 'react'", "from './react.mjs'")
               .replace("'react/jsx-runtime'", "'./jsx.mjs'"))
     source += ("\nimport * as __sdk from './sdk.mjs'\nexport const __t = { readSettings, settingsDirty, saveSettings, inboxState, suppressedByInbox, "
-               "popupFor, PrBadges, CommentPanel, SettingsForm, Button: __sdk.Button, SegmentedControl: __sdk.SegmentedControl, ConfirmDialog: __sdk.ConfirmDialog }\n")
+               "popupFor, PrBadges, CommentPanel, ReplyBox, SettingsForm, Button: __sdk.Button, SegmentedControl: __sdk.SegmentedControl, ConfirmDialog: __sdk.ConfirmDialog }\n")
     (tmp_path / "plugin.mjs").write_text("globalThis.document = { createElement: () => ({ remove() {} }), head: { append() {} } }\n" + source)
     (tmp_path / "run.mjs").write_text(HARNESS)
     done = subprocess.run(["node", "run.mjs"], cwd=tmp_path, text=True, capture_output=True, timeout=60)
@@ -249,3 +278,17 @@ def test_comment_preview_stays_short_when_expanded_and_errors_are_retried(run):
     assert run["panelError"] == ["GitHub said no"]
     assert run["panelOpen"] == {"preview": [280], "body": [4000], "cut": True, "loads": 2}
     assert run["panelLoadsAfterReopen"] == 2  # a good answer is kept
+
+
+@needs_node
+def test_reply_keeps_the_draft_until_it_is_posted_and_sends_only_on_post(run):
+    r = run["reply"]
+    assert r["buttons"] == 2 and r["cancelled"] is True
+    assert r["conversation"] == {"text": "@reviewer-b ", "label": "Post as catduck", "disabled": True, "otherButtons": 0}
+    assert r["inlineStart"] == "" and r["afterRemount"] == "Fixed."
+    assert r["refused"] == {"text": "Fixed.", "error": "GitHub said 403"}
+    assert r["relabelled"] == "Post as other"  # the account changed: the button says so before the next try
+    assert r["lost"]["text"] == "Fixed." and "Check GitHub" in r["lost"]["error"]
+    assert r["done"] == {"open": False, "first": "Fixed."}
+    sent = ["/reply", "POST", {"repo": "sample/app", "number": 8, "body": "Fixed.", "login": "catduck", "comment": 55, "thread": "12"}]
+    assert r["posts"] == [sent] * 3  # refused, lost, then one post for a double click

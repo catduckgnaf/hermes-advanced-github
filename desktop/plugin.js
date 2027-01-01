@@ -4,7 +4,7 @@
 import {
   atom, Badge, Button, ConfirmDialog, EmptyState, ErrorState, GlyphSpinner, host, ListRow, PALETTE_AREA, pluginSettingsHref,
   queryClient, relativeTime, ROUTES_AREA, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-  SIDEBAR_NAV_AREA, useMutation, useQuery, useValue
+  SIDEBAR_NAV_AREA, Textarea, useMutation, useQuery, useValue
 } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -18,6 +18,7 @@ const WATCH_MS = 60_000
 const COMMENT_PREVIEW_CHARS = 280
 const COMMENT_BODY_CHARS = 4_000
 const COMMENT_COUNT = 5
+const REPLY_MAX_CHARS = 65_536
 // Shown before the first answer; the backend's list wins once it answers.
 const CATEGORIES = [
   { id: 'all', label: 'All' }, { id: 'comments', label: 'Comments' }, { id: 'issues', label: 'Issues' },
@@ -66,6 +67,7 @@ const CSS = `
 .agh-comment-preview,.agh-comment-body{font-size:12px;line-height:18px;color:var(--ui-text-secondary);white-space:pre-wrap;overflow-wrap:anywhere}
 .agh-comment-list{display:flex;flex-direction:column;gap:8px;width:100%;padding:8px 12px;border-radius:8px;background:var(--ui-bg-secondary)}
 .agh-comment{display:flex;flex-direction:column;align-items:flex-start;gap:3px}
+.agh-reply{display:flex;flex-direction:column;gap:6px;width:100%;margin-top:4px}
 .agh-settings{display:flex;flex-direction:column;gap:10px;max-width:560px;padding:4px 0}
 .agh-settings h3{font-size:13px;font-weight:600;margin:0}
 .agh-settings p{font-size:12px;line-height:18px;color:var(--ui-text-secondary);margin:0}
@@ -105,10 +107,38 @@ function PrBadges({ pr }) {
   ]
 }
 
+// The open reply of each pull request or issue, kept in memory outside its row: a row is built anew whenever its
+// item changes on GitHub, and that must not throw away what is being typed.
+const $replies = atom({})
+function setReply(key, patch) {
+  const { [key]: now, ...rest } = $replies.get()
+  $replies.set(patch ? { ...rest, [key]: { ...now, ...patch } } : rest)
+}
+
+const commentId = comment => comment.url || `${comment.author}:${comment.created_at}`
+
+function ReplyBox({ draft, login, change, cancel, post }) {
+  const text = draft.text.trim()
+  return jsxs('div', { className: 'agh-reply', children: [
+    jsx(Textarea, { value: draft.text, autoFocus: true, rows: 4, maxLength: REPLY_MAX_CHARS, disabled: draft.busy, spellCheck: true,
+      'aria-label': 'Reply', placeholder: 'Write a reply (Markdown works)', onChange: e => change(e.target.value),
+      onFocus: e => { const end = e.target.value.length; e.target.setSelectionRange(end, end) } }),
+    jsx('div', { className: 'agh-meta', children: draft.inline ? 'Posts in this review thread.' : 'Posts as a new comment in the conversation.' }),
+    draft.error && jsx('div', { role: 'alert', className: 'agh-note', children: draft.error }),
+    jsxs('div', { className: 'agh-actions', children: [
+      jsx(Button, { size: 'sm', disabled: draft.busy || !text || text === draft.start.trim(), onClick: post,
+        children: draft.busy ? 'Posting…' : `Post as ${login}` }),
+      jsx(Button, { size: 'sm', variant: 'ghost', disabled: draft.busy, onClick: cancel, children: 'Cancel' })
+    ] })
+  ] })
+}
+
 function CommentPanel({ ctx, repo, number, thread, preview }) {
-  const [expanded, setExpanded] = useState(false)
+  const key = `${repo}#${number}`
+  const draft = useValue($replies)[key]
+  const [expanded, setExpanded] = useState(!!draft)
   const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState(null)
+  const [result, setResult] = useState(draft ? draft.shown : null)
   const load = async e => {
     e?.stopPropagation?.()
     if (expanded) { setExpanded(false); return }
@@ -118,11 +148,38 @@ function CommentPanel({ ctx, repo, number, thread, preview }) {
     try {
       const q = new URLSearchParams({ repo, number: String(number), ...(thread ? { thread } : {}) })
       const response = await ctx.rest(`/comments?${q}`)
-      setResult(response?.ok ? { comments: response.comments || [] } : { error: response?.message || 'Comments unavailable.' })
+      setResult(response?.ok ? { comments: response.comments || [], login: response.login || '' } : { error: response?.message || 'Comments unavailable.' })
     } catch (err) { setResult({ error: err?.message || 'Comments unavailable.' }) }
     finally { setLoading(false) }
   }
   const rows = (result?.comments || []).slice(0, COMMENT_COUNT)
+  // A conversation has no threads on GitHub, so a reply there starts by naming who it answers.
+  const startReply = comment => {
+    const inline = comment.kind === 'inline' && !!comment.id
+    const named = /^[A-Za-z0-9-]+$/.test(comment.author || '') && comment.author !== 'Unknown' && comment.author !== result.login
+    const start = !inline && named ? `@${comment.author} ` : ''
+    setReply(key, { target: commentId(comment), inline, comment: inline ? comment.id : null, start, text: start, busy: false, error: '', shown: result })
+  }
+  const post = async () => {
+    const now = $replies.get()[key]
+    if (!now || now.busy) return
+    setReply(key, { busy: true, error: '' })
+    try {
+      const res = await ctx.rest('/reply', { method: 'POST', body: { repo, number, body: now.text, login: result.login,
+        ...(now.comment ? { comment: now.comment } : {}), ...(thread ? { thread } : {}) } })
+      if (!res?.ok) {
+        const shown = res?.login ? { ...result, login: res.login } : result // the token's account changed
+        setResult(shown)
+        setReply(key, { busy: false, error: res?.message || 'The reply was not posted.', shown })
+        return
+      }
+      setReply(key, null)
+      setResult({ ...result, comments: [res.comment, ...result.comments] })
+      host.notify({ kind: 'info', message: `Reply posted on ${key}.` })
+    } catch (err) {
+      setReply(key, { busy: false, error: `Hermes did not confirm the reply (${err?.message || 'no answer'}). Check GitHub before you post it again.` })
+    }
+  }
   const clip = (body, limit, mark) => body.length > limit ? `${body.slice(0, limit).trimEnd()}${mark}` : body
   return jsxs('div', { className: 'agh-comments', onClick: e => e.stopPropagation(), children: [
     preview && jsx('div', { className: 'agh-comment-preview', children:
@@ -134,7 +191,12 @@ function CommentPanel({ ctx, repo, number, thread, preview }) {
       : jsx('div', { className: 'agh-comment-list', children: rows.map((comment, i) => jsxs('div', { className: 'agh-comment', children: [
         jsx('div', { className: 'agh-meta', children: `${comment.author || 'Unknown'} · ${comment.kind}${comment.path ? ` · ${comment.path}` : ''}` }),
         jsx('div', { className: 'agh-comment-body', children: clip(comment.body, COMMENT_BODY_CHARS, ' [cut]') }),
-        comment.url && jsx(Button, { size: 'sm', variant: 'ghost', onClick: e => { e.stopPropagation(); open(ctx, comment.url) }, children: 'Open on GitHub' })
+        jsxs('div', { className: 'agh-actions', children: [
+          !draft && result.login && jsx(Button, { size: 'sm', variant: 'ghost', onClick: () => startReply(comment), children: 'Reply' }),
+          comment.url && jsx(Button, { size: 'sm', variant: 'ghost', onClick: e => { e.stopPropagation(); open(ctx, comment.url) }, children: 'Open on GitHub' })
+        ] }),
+        draft?.target === commentId(comment) && jsx(ReplyBox, { draft, login: result.login, post,
+          change: text => setReply(key, { text }), cancel: () => setReply(key, null) })
       ] }, `${comment.url || i}`)) }))
   ] })
 }
